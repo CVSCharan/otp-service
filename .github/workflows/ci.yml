@@ -6,13 +6,26 @@ on:
   pull_request:
     branches: [main, develop]
 
+# Explicit minimal permissions — principle of least privilege
+# GitHub App installation tokens will transition to stateless format (ghs_..., ~520 chars).
+# Never hardcode token length. Always use ${{ secrets.GITHUB_TOKEN }} / ${{ github.token }}.
+permissions:
+  contents: read
+  packages: write   # required only for GHCR push on main
+
 jobs:
   test-and-lint:
+    name: Test & Lint
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        # actions/checkout uses GITHUB_TOKEN internally — no manual token handling needed.
+        # The new stateless ghs_... token format is handled transparently by this action.
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
@@ -27,9 +40,66 @@ jobs:
         uses: golangci/golangci-lint-action@v6
         with:
           version: latest
+        # Token is passed automatically via GITHUB_TOKEN — no hardcoded length assumptions.
 
       - name: Run govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
+  build-docker:
+    name: Build Docker Image
+    runs-on: ubuntu-latest
+    needs: test-and-lint
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
       - name: Build Docker image
-        run: docker build -t otp-service:ci .
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: otp-service:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+        # docker/build-push-action uses GITHUB_TOKEN for cache & registry auth.
+        # Compatible with new stateless ghs_... token format out of the box.
+
+  publish-image:
+    name: Publish to GHCR
+    runs-on: ubuntu-latest
+    needs: build-docker
+    # Only publish on pushes to main (not on PRs)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          # Always use ${{ secrets.GITHUB_TOKEN }} — never hardcode or validate token length.
+          # GitHub App installation tokens now use the stateless ghs_... format and may be
+          # up to ~520 characters. Any code or config that assumed a fixed token length will break.
+          # Reference: https://github.blog/changelog/2026-05-15-github-app-installation-tokens-per-request-override-header
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/otp-service:latest
+            ghcr.io/${{ github.repository_owner }}/otp-service:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

@@ -9,6 +9,7 @@ Centralized documentation for the self-hosted **OTP Service** (Go microservice f
 ```
 docs/
 ├── README.md                  # Index & Revision/Decision Timeline
+├── CHANGELOG.md               # Release & change history
 ├── overview/                  # Vision, scope, and fork delta
 │   ├── project-overview.md
 │   └── customization-plan.md
@@ -50,3 +51,5 @@ docs/
 | **2026-11-26** | **v1.3 — Observability & HA Hardening** | Fixed `HighDeliveryFailureRate` PromQL `sum by (namespace, channel)` aggregation bug and `otp_active_tokens` non-blocking `SCAN` rule. Added Alertmanager Telegram config, `slog` PII redaction, panic recovery, Fast2SMS → MSG91 circuit-breaker failover, and `lefthook` + `gitleaks` + `govulncheck` + CI. |
 | **2026-11-26** | **v1.4 — Runtime, Channels & Longevity** | Recorded **ADR-006** locking **Go** over Node.js 22 LTS & Bun. Added HTTP Email APIs (Resend, ZeptoMail, AWS SES) over raw SMTP/EmailJS, phased channel roadmap (Phase 1: Email + SMS → Phase 2: WhatsApp + Telegram; excluded iMessage), Docker log rotation, and 90-day audit log pruning. |
 | **2026-11-26** | **v1.5 — Admin Dashboard & Repo Scaffold** | Added `admin-dashboard.md` (embedded `/web` UI via `embed.FS`, isolated behind Tailscale/SSH/Cloudflare Zero Trust + TOTP). Cloned `knadh/otpgateway` into `otp-service/`, added Go standard folders, and organized `docs/` into domain subfolders. |
+| **2026-11-26** | **v1.6 — Full Feature Delivery & GitHub Push** | Shipped React 18 + shadcn/ui Admin SPA (6 pages), Three.js 3D Security Core, floating deck sidebar, Forgot Password flow. 3-stage Docker build, .dockerignore, Docker Compose port-conflict fix. All go test -race ./... pass. Code pushed to CVSCharan/otp-service (commit ddff332). |
+| **2026-11-26** | **v1.7 — README Overhaul, CI Hardening & CHANGELOG** | Replaced upstream knadh/otpgateway README with full project-specific README (architecture, API reference, RBAC, env vars, roadmap). Added CHANGELOG.md. Updated CI: GHCR publish-image job, explicit permissions block, compliance with GitHub App installation token format change (stateless ghs_... tokens up to ~520 chars — no hardcoded lengths). |
