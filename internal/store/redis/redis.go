@@ -17,6 +17,11 @@ type Redis struct {
 	conf   Conf
 }
 
+// Client returns the underlying go-redis client for atomic Lua extensions.
+func (r *Redis) Client() *redis.Client {
+	return r.client
+}
+
 var (
 	ctx = context.Background()
 )

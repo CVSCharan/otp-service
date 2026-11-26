@@ -1,17 +1,26 @@
 package main
 
 import (
+	"context"
 	"html/template"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/knadh/koanf/v2"
+	"github.com/knadh/otpgateway/v3/internal/admin"
+	"github.com/knadh/otpgateway/v3/internal/audit"
+	"github.com/knadh/otpgateway/v3/internal/metrics"
+	"github.com/knadh/otpgateway/v3/internal/security"
 	"github.com/knadh/otpgateway/v3/internal/store"
 	"github.com/knadh/otpgateway/v3/internal/store/redis"
+	"github.com/knadh/otpgateway/v3/pkg/models"
+	"github.com/knadh/otpgateway/v3/web"
 	"github.com/knadh/stuffbin"
 	"github.com/zerodha/logf"
 )
@@ -54,10 +63,11 @@ func main() {
 		},
 	}
 
-	// Initialize the Redis store.
+	// Initialize Redis store and Phase 1 extensions.
 	var rc redis.Conf
 	ko.UnmarshalWithConf("store.redis", &rc, koanf.UnmarshalConf{Tag: "json"})
-	app.store = redis.New(rc)
+	rdbStore := redis.New(rc)
+	app.store = rdbStore
 
 	// Check if the Redis server is available by sending a Ping.
 	if err := app.store.Ping(); err != nil {
@@ -76,11 +86,85 @@ func main() {
 		app.lo.Fatal("no auth entries found in config")
 	}
 
+	// Initialize Phase 1 hardened v1 dependencies.
+	slogger := security.NewLogger(os.Getenv("LOG_LEVEL"), os.Getenv("LOG_FORMAT"), os.Stdout)
+	auditLogger := audit.NewAsyncLogger(audit.NoopStore{}, slogger, 1024)
+	metricsReg := metrics.NewRegistry()
+
+	apiPepper := os.Getenv("API_KEY_PEPPER")
+	v1Secrets := make(map[string]string, len(authCreds))
+	for ns, rawSecret := range authCreds {
+		v1Secrets[ns] = security.HMACSHA256Hex(rawSecret, apiPepper)
+	}
+	v1Providers := make(map[string]models.Provider)
+	for name, p := range app.providers {
+		switch name {
+		case "resend":
+			v1Providers["email"] = p.provider
+		case "smtp":
+			if _, exists := v1Providers["email"]; !exists {
+				v1Providers["email"] = p.provider
+			}
+		case "sms_failover":
+			v1Providers["sms"] = p.provider
+		default:
+			if _, exists := v1Providers["sms"]; !exists {
+				v1Providers["sms"] = p.provider
+			}
+		}
+	}
+
+	v1 := &v1Deps{
+		secRedis:         redis.NewSecurityExt(rdbStore.Client()),
+		auditLog:         auditLogger,
+		metrics:          metricsReg,
+		slog:             slogger,
+		providers:        v1Providers,
+		appSecrets:       v1Secrets,
+		apiKeyPepper:     apiPepper,
+		auditPepper:      os.Getenv("AUDIT_PEPPER"),
+		allowedCountries: []string{"IN"},
+		otpLength:        6,
+		otpTTL:           app.constants.OtpTTL,
+		maxAttempts:      app.constants.OtpMaxAttempts,
+		maxSendsPerHour:  3,
+		resendCooldown:   60 * time.Second,
+	}
+
 	// Register HTTP handlers.
 	r := chi.NewRouter()
+	r.Use(v1.recoverMiddleware)
+	r.Use(v1.requestGuardMiddleware)
+
 	r.Get("/", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("otpgateway"))
+		w.Write([]byte("otp-service"))
 	})
+	r.Get("/metrics", metricsReg.Handler())
+
+	// Hardened v1 API endpoints.
+	r.Post("/api/v1/otp/send", v1.hmacAuthMiddleware(v1.handleSend))
+	r.Post("/api/v1/otp/verify", v1.hmacAuthMiddleware(v1.handleVerify))
+	r.Post("/api/v1/otp/resend", v1.hmacAuthMiddleware(v1.handleResend))
+
+	// Internal Admin REST API & embedded UI (enabled when ADMIN_SECRET is set; blocked by Nginx publicly).
+	if adminSecret := os.Getenv("ADMIN_SECRET"); adminSecret != "" {
+		sandbox := &admin.SandboxDeps{
+			SecRedis:  v1.secRedis,
+			AuditLog:  auditLogger,
+			Providers: v1Providers,
+			OTPTTL:    app.constants.OtpTTL,
+		}
+		admin.NewHandler(
+			adminSecret,
+			apiPepper,
+			os.Getenv("ADMIN_EMAIL"),
+			os.Getenv("ADMIN_PASSWORD"),
+			v1Secrets,
+			sandbox,
+		).RegisterRoutes(r)
+		r.Handle("/admin/*", web.Handler())
+	}
+
 	r.Get("/api/providers", auth(authCreds, wrap(app, handleGetProviders)))
 	r.Get("/api/health", wrap(app, handleHealthCheck))
 	r.Put("/api/otp/{id}", auth(authCreds, wrap(app, handleSetOTP)))
@@ -97,17 +181,30 @@ func main() {
 		app.fs.FileServer().ServeHTTP(w, r)
 	})
 
-	// HTTP Server.
-
+	// HTTP Server with Slowloris protection & graceful SIGTERM shutdown.
 	srv := &http.Server{
-		Addr:         ko.MustString("app.address"),
-		ReadTimeout:  ko.MustDuration("app.server_timeout"),
-		WriteTimeout: ko.MustDuration("app.server_timeout"),
-		Handler:      r,
+		Addr:              ko.MustString("app.address"),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       ko.MustDuration("app.server_timeout"),
+		WriteTimeout:      ko.MustDuration("app.server_timeout"),
+		IdleTimeout:       60 * time.Second,
+		Handler:           r,
 	}
 
-	app.lo.Info("starting server", "address", srv.Addr)
-	if err := srv.ListenAndServe(); err != nil {
-		app.lo.Fatal("couldn't start server", "error", err)
-	}
+	go func() {
+		app.lo.Info("starting server", "address", srv.Addr)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			app.lo.Fatal("couldn't start server", "error", err)
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)
+	<-stop
+
+	app.lo.Info("shutting down gracefully...")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(ctx)
+	_ = auditLogger.Flush()
 }

@@ -1,0 +1,31 @@
+# Version control & docs (not needed in runtime image)
+.git
+.github
+docs
+README.md
+LICENSE
+*.md
+
+# Local secrets & runtime configs (mounted at runtime via compose, NEVER baked into image)
+.env
+.env.*
+!.env.example
+config.toml
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# Frontend dependencies & local build cache (ui-builder stage builds fresh)
+web/node_modules
+web/dist/*
+!web/dist/index.html
+
+# OS & Editor files
+.DS_Store
+**/.DS_Store
+.idea
+.vscode
+*.out
+*.test

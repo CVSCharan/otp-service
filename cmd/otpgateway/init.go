@@ -14,8 +14,12 @@ import (
 	"github.com/knadh/koanf/providers/file"
 	"github.com/knadh/koanf/providers/posflag"
 	"github.com/knadh/koanf/v2"
+	"github.com/knadh/otpgateway/v3/internal/providers/failover"
+	"github.com/knadh/otpgateway/v3/internal/providers/fast2sms"
 	"github.com/knadh/otpgateway/v3/internal/providers/kaleyra"
+	"github.com/knadh/otpgateway/v3/internal/providers/msg91"
 	"github.com/knadh/otpgateway/v3/internal/providers/pinpoint"
+	"github.com/knadh/otpgateway/v3/internal/providers/resend"
 	"github.com/knadh/otpgateway/v3/internal/providers/smtp"
 	"github.com/knadh/otpgateway/v3/internal/providers/webhook"
 	"github.com/knadh/otpgateway/v3/pkg/models"
@@ -193,6 +197,43 @@ func initProviders(ko *koanf.Koanf) map[string]*provider {
 			provider: p,
 			tpl:      initProviderTpl(ko.String(fmt.Sprintf("%s.subject", key)), ko.String(fmt.Sprintf("%s.template", key))),
 		}
+	}
+
+	// Fast2SMS, MSG91, Resend (env-driven or config-driven) + circuit-breaker failover.
+	var fast2smsProv, msg91Prov models.Provider
+	if key := os.Getenv("FAST2SMS_API_KEY"); key != "" {
+		cfg := fmt.Sprintf(`{"api_key":%q,"sender_id":%q,"route":%q,"template_id":%q}`,
+			key, os.Getenv("FAST2SMS_SENDER_ID"), os.Getenv("FAST2SMS_ROUTE"), os.Getenv("FAST2SMS_TEMPLATE_ID"))
+		p, err := fast2sms.New([]byte(cfg))
+		if err != nil {
+			lo.Fatalf("error initializing fast2sms: %v", err)
+		}
+		fast2smsProv = p
+		out["fast2sms"] = &provider{provider: p, tpl: &providerTpl{}}
+	}
+	if key := os.Getenv("MSG91_AUTH_KEY"); key != "" {
+		cfg := fmt.Sprintf(`{"auth_key":%q,"template_id":%q,"sender_id":%q}`,
+			key, os.Getenv("MSG91_TEMPLATE_ID"), os.Getenv("MSG91_SENDER_ID"))
+		p, err := msg91.New([]byte(cfg))
+		if err != nil {
+			lo.Fatalf("error initializing msg91: %v", err)
+		}
+		msg91Prov = p
+		out["msg91"] = &provider{provider: p, tpl: &providerTpl{}}
+	}
+	if fast2smsProv != nil && msg91Prov != nil {
+		out["sms_failover"] = &provider{
+			provider: failover.New(fast2smsProv, msg91Prov, 60*time.Second, 3),
+			tpl:      &providerTpl{},
+		}
+	}
+	if key := os.Getenv("RESEND_API_KEY"); key != "" {
+		cfg := fmt.Sprintf(`{"api_key":%q,"from":%q}`, key, os.Getenv("EMAIL_FROM"))
+		p, err := resend.New([]byte(cfg))
+		if err != nil {
+			lo.Fatalf("error initializing resend: %v", err)
+		}
+		out["resend"] = &provider{provider: p, tpl: &providerTpl{}}
 	}
 
 	if len(out) == 0 {

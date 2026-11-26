@@ -1,0 +1,19 @@
+pre-commit:
+  parallel: true
+  commands:
+    fmt:
+      glob: "*.go"
+      run: gofmt -l {staged_files}
+    lint:
+      glob: "*.go"
+      run: golangci-lint run --new-from-rev=HEAD
+    secrets:
+      run: gitleaks protect --staged --redact
+
+pre-push:
+  parallel: true
+  commands:
+    test-race:
+      run: go test -race ./...
+    vuln:
+      run: govulncheck ./...

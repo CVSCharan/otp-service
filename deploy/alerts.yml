@@ -1,0 +1,28 @@
+groups:
+  - name: otp-service
+    rules:
+      - alert: HighDeliveryFailureRate
+        expr: |
+          sum by (namespace, channel) (rate(otp_sends_total{status="delivery_failed"}[5m])) /
+          sum by (namespace, channel) (rate(otp_sends_total[5m])) > 0.1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "OTP delivery failure rate > 10%"
+
+      - alert: OTPRateLimitSpike
+        expr: sum by (namespace) (rate(otp_rate_limit_hits_total[5m])) > 10
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High OTP rate limit hits — possible flooding attack"
+
+      - alert: BruteForceDetected
+        expr: sum by (namespace) (rate(otp_verifications_total{result="max_attempts"}[5m])) > 5
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Possible OTP brute-force attack detected"

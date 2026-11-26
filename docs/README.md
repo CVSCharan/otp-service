@@ -1,0 +1,52 @@
+# `otp-service` Documentation
+
+Centralized documentation for the self-hosted **OTP Service** (Go microservice forked from `knadh/otpgateway`).
+
+---
+
+## Folder Structure
+
+```
+docs/
+├── README.md                  # Index & Revision/Decision Timeline
+├── overview/                  # Vision, scope, and fork delta
+│   ├── project-overview.md
+│   └── customization-plan.md
+├── architecture/              # System design, DB, and Redis internals
+│   ├── architecture.md
+│   ├── database-schema.md
+│   └── redis-design.md
+├── api/                       # Public OTP API & Admin Control Plane
+│   ├── api-reference.md
+│   └── admin-dashboard.md
+├── security/                  # Threat model, crypto, rate limiting
+│   └── security-model.md
+├── integrations/              # Email, SMS, WhatsApp, Telegram adapters
+│   └── delivery-adapters.md
+├── operations/                # Config, Docker/Nginx, dev workflow, alerts
+│   ├── configuration.md
+│   ├── deployment-guide.md
+│   ├── development-guide.md
+│   └── monitoring.md
+└── adr/                       # Architecture Decision Records
+    ├── README.md
+    ├── adr-001-fork-otpgateway.md
+    ├── adr-002-redis-otp-store.md
+    ├── adr-003-bcrypt-otp-hashing.md
+    ├── adr-004-postgres-audit-log.md
+    ├── adr-005-identifier-hashing.md
+    └── adr-006-runtime-go-vs-node-bun.md
+```
+
+---
+
+## Revision & Decision Timeline
+
+| Date | Revision | Summary of Decisions & Changes |
+|---|---|---|
+| **2026-11-26** | **v1.0 — Initial Blueprint** | Created initial 12 core docs + 5 ADRs (`kebab-case.md`). Selected **`knadh/otpgateway` (Go)** over building from scratch or heavy IAMs (Logto, SuperTokens, privacyIDEA). |
+| **2026-11-26** | **v1.1 — Architecture & Security Audit** | Corrected upstream Redis facts (`otpgateway` v3 already includes `[store.redis]`). Removed Node.js leaks (BullMQ/Pino) in favor of synchronous Go delivery + `log/slog`. Replaced per-request `bcrypt` API auth with `HMAC-SHA256` (`API_KEY_PEPPER`) to prevent CPU DoS. Added `AUDIT_PEPPER` for phone hashes, atomic Redis Lua rate limits, country allowlist (`IN`), and fixed Nginx `limit_req_zone` + Docker Prometheus `0.0.0.0:9090` binding. |
+| **2026-11-26** | **v1.2 — OWASP / Concurrency Audit** | Eliminated TOCTOU & replay race conditions on `/verify` using atomic Redis Lua attempt reservation + `DEL == 1` single-use check. Preserved `attempts` across `/resend` (max 2 resends). Expanded OTP keyspace to full `000000–999999`, mandated 128-bit `otpId`, added 16 KB body limit, Slowloris `ReadHeaderTimeout`, and graceful `SIGTERM` shutdown. |
+| **2026-11-26** | **v1.3 — Observability & HA Hardening** | Fixed `HighDeliveryFailureRate` PromQL `sum by (namespace, channel)` aggregation bug and `otp_active_tokens` non-blocking `SCAN` rule. Added Alertmanager Telegram config, `slog` PII redaction, panic recovery, Fast2SMS → MSG91 circuit-breaker failover, and `lefthook` + `gitleaks` + `govulncheck` + CI. |
+| **2026-11-26** | **v1.4 — Runtime, Channels & Longevity** | Recorded **ADR-006** locking **Go** over Node.js 22 LTS & Bun. Added HTTP Email APIs (Resend, ZeptoMail, AWS SES) over raw SMTP/EmailJS, phased channel roadmap (Phase 1: Email + SMS → Phase 2: WhatsApp + Telegram; excluded iMessage), Docker log rotation, and 90-day audit log pruning. |
+| **2026-11-26** | **v1.5 — Admin Dashboard & Repo Scaffold** | Added `admin-dashboard.md` (embedded `/web` UI via `embed.FS`, isolated behind Tailscale/SSH/Cloudflare Zero Trust + TOTP). Cloned `knadh/otpgateway` into `otp-service/`, added Go standard folders, and organized `docs/` into domain subfolders. |
