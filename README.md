@@ -157,7 +157,9 @@ docker compose --profile monitoring up -d
 | `POST` | `/api/v1/otp/send` | Generate & send an OTP |
 | `POST` | `/api/v1/otp/verify` | Verify an OTP (atomic, single-use) |
 | `POST` | `/api/v1/otp/resend` | Resend OTP (max 2 resends) |
-| `GET`  | `/api/health` | Health check |
+| `GET`  | `/api/health` | Legacy health check |
+| `GET`  | `/live` | Liveness probe (`status`, `uptime_seconds`) |
+| `GET`  | `/ready` | Readiness probe (`redis`, `audit_db`) |
 
 **Send OTP:**
 
@@ -355,6 +357,8 @@ Quick steps:
 
 | Variable | Required | Description |
 |---|:---:|---|
+| `SERVER_PORT` | — | HTTP server port for Go backend, Vite proxy, &amp; Docker (default `3000`) |
+| `VITE_PORT` | — | Vite dev server port (default `5173`) |
 | `ADMIN_EMAIL` | ✅ | Super Admin login email |
 | `ADMIN_PASSWORD` | ✅ | Super Admin password (12+ chars) |
 | `ADMIN_SECRET` | ✅ | Session signing key (32+ bytes, random) |

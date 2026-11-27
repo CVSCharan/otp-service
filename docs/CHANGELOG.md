@@ -28,6 +28,17 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - **DB History & Paginated Audit Logs (`internal/audit/`, `web/src/App.tsx`):** Added `QueryLogs` for SQLite/PostgreSQL with pagination (`limit`, `offset`, `total`), storage source badge, channel/status/search filters, and **Export CSV**.
 - **90-Day Retention Pruner (`cmd/otpgateway/main.go`):** Wired `audit.StartRetentionPruner` to automatically prune audit logs older than 90 days.
 - **MERN-Style Dev & Start Scripts (`package.json`, `scripts/dev.sh`):** Added `npm run dev`, `npm start`, `npm test`, and `npm run build` for native local development without Docker Desktop.
+- **Liveness & Readiness Probes (`cmd/otpgateway/main.go`):** Added `GET /live` (`uptime_seconds`) and `GET /ready` (Redis + Audit DB connectivity checks).
+- **Structured Access Logging (`cmd/otpgateway/v1_handlers.go`):** Added `accessLogMiddleware` emitting `method`, `path`, `status`, `duration_ms`, and `request_id` via `slog`.
+- **15-Minute Secret Rotation Grace Window (`internal/admin/admin.go`, `v1_handlers.go`):** Rotating an app API key retains the previous digest for 900s (`graceWindowSeconds: 900`) to prevent `401` errors during rolling client deploys.
+- **Prometheus Cardinality Guard (`internal/metrics/metrics.go`):** Capped unique series per metric at 500 with `_overflow` aggregation.
+- **Dynamic `.env` Port Sync:** Wired `SERVER_PORT` and `VITE_PORT` across `cmd/otpgateway/main.go`, `web/vite.config.ts`, `scripts/dev.sh`, `deploy/docker-compose.yml`, and `.env.example`.
+
+### Fixed
+- **Prometheus Scrape Target (`deploy/prometheus.yml`):** Fixed target port from `9090` to `3000` (matching `/metrics` server port).
+- **V1 Verify Audit Logging (`cmd/otpgateway/v1_handlers.go`):** Added `SentAt: now` on `StatusVerified` and logged failed verification attempts (`INVALID`, `NOT_FOUND`, `MAX_ATTEMPTS`, `EXPIRED_OR_ALREADY_USED`).
+- **IP Rate-Limit Key (`cmd/otpgateway/v1_handlers.go`):** Stripped ephemeral TCP port via `net.SplitHostPort` when `X-Real-IP` is absent.
+- **Case-Insensitive DB Search (`internal/audit/sqlstore.go`):** Used `LOWER(...) LIKE LOWER(?)` for consistent SQLite and PostgreSQL search behavior.
 
 ### Changed
 - **Admin Credentials Hardening (`internal/admin/admin.go`):** Removed silent default credentials (`admin@otp.local` / `Admin@123456`); startup now panics if `ADMIN_SECRET` is set without `ADMIN_EMAIL` and a 12+ character `ADMIN_PASSWORD`.
