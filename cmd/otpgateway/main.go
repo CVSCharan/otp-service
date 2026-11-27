@@ -191,12 +191,47 @@ func main() {
 	}
 
 	// Register HTTP handlers.
+	startTime := time.Now()
 	r := chi.NewRouter()
 	r.Use(v1.recoverMiddleware)
+	r.Use(v1.accessLogMiddleware)
 	r.Use(v1.requestGuardMiddleware)
 
 	r.Get("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("otp-service"))
+	})
+	r.Get("/live", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":         "alive",
+			"uptime_seconds": int(time.Since(startTime).Seconds()),
+		})
+	})
+	r.Get("/ready", func(w http.ResponseWriter, r *http.Request) {
+		redisStatus := "ok"
+		if err := rdbStore.Ping(); err != nil {
+			redisStatus = "unavailable"
+		}
+		dbStatus := "disabled"
+		if sqlStore != nil {
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			if err := sqlStore.Ping(ctx); err != nil {
+				dbStatus = "unavailable"
+			} else {
+				dbStatus = "ok"
+			}
+			cancel()
+		}
+		code := http.StatusOK
+		overall := "ready"
+		if redisStatus != "ok" || dbStatus == "unavailable" {
+			code = http.StatusServiceUnavailable
+			overall = "not_ready"
+		}
+		writeJSON(w, code, map[string]any{
+			"status":   overall,
+			"redis":    redisStatus,
+			"audit_db": dbStatus,
+		})
 	})
 	r.Get("/metrics", metricsReg.Handler())
 
@@ -222,7 +257,7 @@ func main() {
 			v1Secrets,
 			sandbox,
 		)
-		v1.secretLookup = adminHandler.LookupSecretHash
+		v1.secretLookup = adminHandler.LookupSecretHashes
 		adminHandler.RegisterRoutes(r)
 		r.Handle("/admin/*", web.Handler())
 	}

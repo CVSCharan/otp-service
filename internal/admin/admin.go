@@ -64,11 +64,13 @@ type sessionPayload struct {
 
 // AppRecord represents a registered client application (never exposes raw secret).
 type AppRecord struct {
-	Namespace       string   `json:"namespace"`
-	Name            string   `json:"name"`
-	AllowedChannels []string `json:"allowed_channels"`
-	IsActive        bool     `json:"is_active"`
-	SecretHash      string   `json:"-"`
+	Namespace           string    `json:"namespace"`
+	Name                string    `json:"name"`
+	AllowedChannels     []string  `json:"allowed_channels"`
+	IsActive            bool      `json:"is_active"`
+	SecretHash          string    `json:"-"`
+	PrevSecretHash      string    `json:"-"`
+	PrevSecretExpiresAt time.Time `json:"-"`
 }
 
 // SandboxDeps enables real Redis-backed OTP send/verify testing, logs, and alerts from the Admin UI.
@@ -918,16 +920,20 @@ func (h *Handler) listApps(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "apps": list})
 }
 
-// LookupSecretHash returns the active HMAC-SHA256 secret digest for a namespace,
-// allowing /api/v1/otp/* to reflect apps created, disabled, or rotated in the Admin UI.
-func (h *Handler) LookupSecretHash(namespace string) (string, bool) {
+// LookupSecretHashes returns all currently valid HMAC-SHA256 secret digests for a namespace
+// (including the previous secret if still within the 15-minute rotation grace window).
+func (h *Handler) LookupSecretHashes(namespace string) ([]string, bool) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	app, ok := h.apps[namespace]
 	if !ok || !app.IsActive {
-		return "", false
+		return nil, false
 	}
-	return app.SecretHash, true
+	hashes := []string{app.SecretHash}
+	if app.PrevSecretHash != "" && time.Now().Before(app.PrevSecretExpiresAt) {
+		hashes = append(hashes, app.PrevSecretHash)
+	}
+	return hashes, true
 }
 
 func (h *Handler) persistApp(ctx context.Context, app *AppRecord) {
@@ -1023,6 +1029,8 @@ func (h *Handler) rotateSecret(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	app, ok := h.apps[ns]
 	if ok {
+		app.PrevSecretHash = app.SecretHash
+		app.PrevSecretExpiresAt = time.Now().Add(15 * time.Minute)
 		app.SecretHash = security.HMACSHA256Hex(rawSecret, h.apiKeyPepper)
 	}
 	h.mu.Unlock()
@@ -1033,9 +1041,10 @@ func (h *Handler) rotateSecret(w http.ResponseWriter, r *http.Request) {
 	}
 	h.persistApp(r.Context(), app)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"success":   true,
-		"namespace": ns,
-		"secret":    rawSecret,
+		"success":            true,
+		"namespace":          ns,
+		"secret":             rawSecret,
+		"graceWindowSeconds": 900,
 	})
 }
 

@@ -119,6 +119,11 @@ func (s *SQLStore) Close() error {
 	return s.db.Close()
 }
 
+// Ping verifies database connectivity for readiness probes.
+func (s *SQLStore) Ping(ctx context.Context) error {
+	return s.db.PingContext(ctx)
+}
+
 // QueryLogs returns paginated, filtered audit history from SQLite or PostgreSQL.
 func (s *SQLStore) QueryLogs(ctx context.Context, f LogFilter) (LogPage, error) {
 	if f.Limit <= 0 || f.Limit > 200 {
@@ -143,7 +148,7 @@ func (s *SQLStore) QueryLogs(ctx context.Context, f LogFilter) (LogPage, error) 
 		args = append(args, f.Namespace)
 	}
 	if f.Search != "" {
-		conds = append(conds, "(otp_id LIKE ? OR namespace LIKE ?)")
+		conds = append(conds, "(LOWER(otp_id) LIKE LOWER(?) OR LOWER(namespace) LIKE LOWER(?))")
 		pat := "%" + f.Search + "%"
 		args = append(args, pat, pat)
 	}

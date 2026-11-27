@@ -29,6 +29,8 @@ func NewRegistry() *Registry {
 	}
 }
 
+const maxMetricSeries = 500
+
 func (r *Registry) incr(m map[string]*atomic.Int64, key string, delta int64) {
 	r.mu.RLock()
 	c, ok := m[key]
@@ -39,8 +41,19 @@ func (r *Registry) incr(m map[string]*atomic.Int64, key string, delta int64) {
 	}
 	r.mu.Lock()
 	if c, ok = m[key]; !ok {
-		c = &atomic.Int64{}
-		m[key] = c
+		if len(m) >= maxMetricSeries {
+			// Cardinality guard: fold unbounded label combinations into _overflow.
+			const overflowKey = `namespace="_overflow"`
+			if oc, exists := m[overflowKey]; exists {
+				c = oc
+			} else {
+				c = &atomic.Int64{}
+				m[overflowKey] = c
+			}
+		} else {
+			c = &atomic.Int64{}
+			m[key] = c
+		}
 	}
 	r.mu.Unlock()
 	c.Add(delta)
