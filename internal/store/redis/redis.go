@@ -55,7 +55,7 @@ func New(c Conf) *Redis {
 		c.KeyPrefix = "OTP"
 	}
 
-	client := redis.NewClient(&redis.Options{
+	opts := &redis.Options{
 		Addr:         fmt.Sprintf("%s:%d", c.Host, c.Port),
 		Username:     c.Username,
 		Password:     c.Password,
@@ -63,7 +63,17 @@ func New(c Conf) *Redis {
 		DialTimeout:  c.Timeout,
 		WriteTimeout: c.Timeout,
 		ReadTimeout:  c.Timeout,
-	})
+	}
+
+	// Connection pooling config
+	if c.MaxActive > 0 {
+		opts.PoolSize = c.MaxActive
+	}
+	if c.MaxIdle > 0 {
+		opts.MinIdleConns = c.MaxIdle
+	}
+
+	client := redis.NewClient(opts)
 
 	return &Redis{
 		conf:   c,

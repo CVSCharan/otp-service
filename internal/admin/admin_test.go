@@ -57,7 +57,7 @@ func TestAdminRBAC_DemoUserAndSandbox(t *testing.T) {
 	rdb := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
 	defer rdb.Close()
 
-	h := NewHandler("super-admin-secret", "pepper", "", "", map[string]string{}, &SandboxDeps{
+	h := NewHandler("super-admin-secret", "pepper", "admin@otp.local", "Admin@123456", map[string]string{}, &SandboxDeps{
 		SecRedis: redisstore.NewSecurityExt(rdb),
 		OTPTTL:   5 * time.Minute,
 	})

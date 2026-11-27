@@ -12,7 +12,8 @@ docs/
 ├── CHANGELOG.md               # Release & change history
 ├── overview/                  # Vision, scope, and fork delta
 │   ├── project-overview.md
-│   └── customization-plan.md
+│   ├── customization-plan.md
+│   └── assessment-report.md
 ├── architecture/              # System design, DB, and Redis internals
 │   ├── architecture.md
 │   ├── database-schema.md
@@ -53,3 +54,5 @@ docs/
 | **2026-11-26** | **v1.5 — Admin Dashboard & Repo Scaffold** | Added `admin-dashboard.md` (embedded `/web` UI via `embed.FS`, isolated behind Tailscale/SSH/Cloudflare Zero Trust + TOTP). Cloned `knadh/otpgateway` into `otp-service/`, added Go standard folders, and organized `docs/` into domain subfolders. |
 | **2026-11-26** | **v1.6 — Full Feature Delivery & GitHub Push** | Shipped React 18 + shadcn/ui Admin SPA (6 pages), Three.js 3D Security Core, floating deck sidebar, Forgot Password flow. 3-stage Docker build, .dockerignore, Docker Compose port-conflict fix. All go test -race ./... pass. Code pushed to CVSCharan/otp-service (commit ddff332). |
 | **2026-11-26** | **v1.7 — README Overhaul, CI Hardening & CHANGELOG** | Replaced upstream knadh/otpgateway README with full project-specific README (architecture, API reference, RBAC, env vars, roadmap). Added CHANGELOG.md. Updated CI: GHCR publish-image job, explicit permissions block, compliance with GitHub App installation token format change (stateless ghs_... tokens up to ~520 chars — no hardcoded lengths). |
+| **2026-11-27** | **v1.8 — Phase 1 Prod Hardening & Admin UI Card Revisions** | Enforced explicit `ADMIN_EMAIL`/`ADMIN_PASSWORD` (min 12 chars) when `ADMIN_SECRET` is set. Wired persistent `sqlite`/`postgres` audit store in `main.go` (WAL mode + CGO enabled in `Dockerfile`), Redis `PoolSize`/`MinIdleConns`, and Fast2SMS `POST` header auth. Added failed-attempt audit logging in Sandbox, Vite dev proxy, Admin UI card/table revisions (Sandbox result cards + countdown, Logs 4 KPI cards + search + mobile cards, Apps card grid + 2-step rotate confirm, Alerts health badges), and Redis `--stop-writes-on-bgsave-error no`. |
+| **2026-11-28** | **v1.9 — Dynamic App Sync, DB History & Native Dev Scripts** | Persisted client apps in `otp_apps` (`SQLStore`) and synced Admin UI create/disable/rotate directly to `/api/v1/otp/*` (`LookupSecretHash`). Added paginated DB log querying (`QueryLogs`) with `DB History & Logs` UI (channel/status/search filters, Previous/Next pagination, CSV export). Added Fast2SMS `route=q` + JSON response error parsing, 90-day `StartRetentionPruner`, single-flow 3-step OTP Sandbox, and MERN-style root `package.json` + `scripts/dev.sh`. |

@@ -15,6 +15,7 @@ otpgateway
 .env.*
 !.env.example
 config.toml
+config.local.toml
 data/
 *.db
 *.sqlite

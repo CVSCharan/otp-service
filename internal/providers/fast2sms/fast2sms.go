@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -75,29 +76,53 @@ func (p *Provider) Push(otp models.OTP, _ string, _ []byte) error {
 	}
 
 	params := url.Values{}
-	params.Set("authorization", p.cfg.APIKey)
 	params.Set("route", p.cfg.Route)
-	params.Set("sender_id", p.cfg.SenderID)
-	params.Set("message", p.cfg.TemplateID)
-	params.Set("variables_values", otp.OTP)
 	params.Set("flash", "0")
 	params.Set("numbers", number)
+	switch strings.ToLower(p.cfg.Route) {
+	case "q":
+		// Quick SMS route (non-DLT testing): sends plain text message.
+		params.Set("message", fmt.Sprintf("Your OTP verification code is %s. Valid for 5 minutes.", otp.OTP))
+	case "otp":
+		params.Set("variables_values", otp.OTP)
+	default:
+		// DLT route (production India SMS).
+		params.Set("sender_id", p.cfg.SenderID)
+		params.Set("message", p.cfg.TemplateID)
+		params.Set("variables_values", otp.OTP)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.cfg.Endpoint+"?"+params.Encode(), nil)
+	// Use POST with API key in Authorization header (not query string) to avoid
+	// credential leakage in access logs.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.cfg.Endpoint, strings.NewReader(params.Encode()))
 	if err != nil {
 		return err
 	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Authorization", p.cfg.APIKey)
+
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return fmt.Errorf("fast2sms request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode >= 300 {
-		return fmt.Errorf("fast2sms returned status %d", resp.StatusCode)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	var apiResp struct {
+		Return     *bool `json:"return"`
+		StatusCode int   `json:"status_code"`
+		Message    any   `json:"message"`
+	}
+	_ = json.Unmarshal(body, &apiResp)
+
+	if resp.StatusCode >= 300 || (apiResp.Return != nil && !*apiResp.Return) {
+		if apiResp.Message != nil {
+			return fmt.Errorf("fast2sms error (status %d): %v", resp.StatusCode, apiResp.Message)
+		}
+		return fmt.Errorf("fast2sms returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return nil
 }

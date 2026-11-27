@@ -120,9 +120,16 @@ export default function App() {
 
   // Logs & Alerts
   const [logs, setLogs] = useState<LogRow[]>([])
+  const [logTotal, setLogTotal] = useState(0)
+  const [logOffset, setLogOffset] = useState(0)
+  const [logSource, setLogSource] = useState("memory")
   const [logStatusFilter, setLogStatusFilter] = useState("")
+  const [logChannelFilter, setLogChannelFilter] = useState("")
+  const [logSearch, setLogSearch] = useState("")
   const [alerts, setAlerts] = useState<AlertsInfo | null>(null)
   const [alertTestMsg, setAlertTestMsg] = useState("")
+  const [confirmRotateNs, setConfirmRotateNs] = useState<string | null>(null)
+  const [copiedId, setCopiedId] = useState<string | null>(null)
 
   // Profile Change Password
   const [curPass, setCurPass] = useState("")
@@ -140,6 +147,22 @@ export default function App() {
   const [sbOtpInput, setSbOtpInput] = useState("")
   const [sbVerifyResult, setSbVerifyResult] = useState<Record<string, any> | null>(null)
   const [sbBusy, setSbBusy] = useState(false)
+  const [sbStep, setSbStep] = useState<"input" | "verify" | "done">("input")
+  const [sbCountdown, setSbCountdown] = useState<number>(0)
+  const [sbShowRawSend, setSbShowRawSend] = useState(false)
+  const [sbShowRawVerify, setSbShowRawVerify] = useState(false)
+
+  useEffect(() => {
+    if (sbCountdown <= 0) return
+    const timer = setInterval(() => setSbCountdown((c) => Math.max(0, c - 1)), 1000)
+    return () => clearInterval(timer)
+  }, [sbCountdown])
+
+  function copyText(key: string, text: string) {
+    navigator.clipboard.writeText(text)
+    setCopiedId(key)
+    setTimeout(() => setCopiedId((prev) => (prev === key ? null : prev)), 1500)
+  }
 
   const hasPerm = (p: string) => Boolean(user?.permissions.includes(p))
 
@@ -187,14 +210,57 @@ export default function App() {
     ])
     if (appsRes.ok) setApps((await appsRes.json()).apps || [])
     if (statsRes.ok) setStats(await statsRes.json())
-    if (logsRes.ok) setLogs((await logsRes.json()).logs || [])
+    if (logsRes.ok) {
+      const ld = await logsRes.json()
+      setLogs(ld.logs || [])
+      setLogTotal(ld.total ?? (ld.logs || []).length)
+      setLogSource(ld.source || "memory")
+    }
     if (alertsRes.ok) setAlerts(await alertsRes.json())
   }
 
-  async function loadLogs(status = logStatusFilter) {
-    const q = status ? `?status=${encodeURIComponent(status)}` : ""
-    const r = await api(`/logs${q}`)
-    if (r.ok) setLogs((await r.json()).logs || [])
+  async function loadLogs(
+    status = logStatusFilter,
+    channel = logChannelFilter,
+    search = logSearch,
+    offset = logOffset
+  ) {
+    const params = new URLSearchParams()
+    params.set("limit", "25")
+    params.set("offset", String(offset))
+    if (status) params.set("status", status)
+    if (channel) params.set("channel", channel)
+    if (search.trim()) params.set("search", search.trim())
+    const r = await api(`/logs?${params.toString()}`)
+    if (r.ok) {
+      const ld = await r.json()
+      setLogs(ld.logs || [])
+      setLogTotal(ld.total ?? (ld.logs || []).length)
+      setLogSource(ld.source || "memory")
+      setLogOffset(offset)
+    }
+  }
+
+  function exportLogsCSV() {
+    const header = ["Time", "OTP ID", "Namespace", "Channel", "Identifier Hash", "Provider", "Status", "Error"]
+    const rows = logs.map((l) => [
+      l.sentAt,
+      l.otpId,
+      l.namespace,
+      l.channel || "",
+      l.identifierHash || "",
+      l.provider || "",
+      l.status,
+      (l.errorMessage || "").replace(/"/g, '""'),
+    ])
+    const csv = [header, ...rows].map((r) => r.map((v) => `"${v}"`).join(",")).join("\n")
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement("a")
+    a.href = url
+    a.download = `otp-audit-logs-${new Date().toISOString().slice(0, 10)}.csv`
+    a.click()
+    URL.revokeObjectURL(url)
   }
 
   async function handleLogin(e: React.FormEvent) {
@@ -289,9 +355,9 @@ export default function App() {
   }
 
   async function handleRotate(ns: string) {
-    if (!confirm(`Rotate secret for "${ns}"? Existing calls using the old secret will fail immediately.`)) return
     const r = await api(`/apps/${ns}/rotate`, { method: "POST" })
     const data = await r.json()
+    setConfirmRotateNs(null)
     if (r.ok) {
       setSecretBanner(`New secret for "${ns}" (shown ONCE): ${data.secret}`)
     }
@@ -301,6 +367,7 @@ export default function App() {
     e.preventDefault()
     setSbBusy(true)
     setSbVerifyResult(null)
+    setSbOtpInput("")
     try {
       const r = await api("/sandbox/send", {
         method: "POST",
@@ -315,7 +382,10 @@ export default function App() {
       const data = await r.json()
       setSbSendResult(data)
       if (data.otpId) setSbOtpID(data.otpId)
-      if (data.sandboxOtpPreview) setSbOtpInput(data.sandboxOtpPreview)
+      if (data.expiresIn) setSbCountdown(data.expiresIn)
+      if (r.ok && data.success) {
+        setSbStep("verify")
+      }
       loadLogs()
     } finally {
       setSbBusy(false)
@@ -328,9 +398,14 @@ export default function App() {
     try {
       const r = await api("/sandbox/verify", {
         method: "POST",
-        body: JSON.stringify({ namespace: sbNamespace, otpId: sbOtpID, otp: sbOtpInput }),
+        body: JSON.stringify({ namespace: sbNamespace, otpId: sbOtpID, otp: sbOtpInput, channel: sbChannel }),
       })
-      setSbVerifyResult(await r.json())
+      const data = await r.json()
+      setSbVerifyResult(data)
+      if (data.valid) {
+        setSbCountdown(0)
+        setSbStep("done")
+      }
       loadLogs()
     } finally {
       setSbBusy(false)
@@ -540,7 +615,7 @@ export default function App() {
   const navItems: { key: NavKey; label: string; icon: React.ReactNode }[] = [
     { key: "overview", label: "Dashboard", icon: <LayoutDashboard className="h-4 w-4" /> },
     { key: "sandbox", label: "OTP Test Sandbox", icon: <FlaskConical className="h-4 w-4" /> },
-    { key: "logs", label: "Audit Logs", icon: <FileText className="h-4 w-4" /> },
+    { key: "logs", label: "DB History & Logs", icon: <FileText className="h-4 w-4" /> },
     { key: "apps", label: "Apps & API Keys", icon: <KeyRound className="h-4 w-4" /> },
     { key: "alerts", label: "Alerts & Health", icon: <Bell className="h-4 w-4" /> },
     { key: "profile", label: "Profile & Roles", icon: <UserCheck className="h-4 w-4" /> },
@@ -765,165 +840,237 @@ export default function App() {
             </div>
           )}
 
-          {/* OTP TEST SANDBOX */}
+          {/* OTP TEST SANDBOX — Unified Single-Flow Verification */}
           {nav === "sandbox" && (
-            <div className="grid gap-4 md:grid-cols-2">
+            <div className="max-w-xl mx-auto">
               <Card>
                 <CardHeader>
-                  <CardTitle>1. Send Test OTP</CardTitle>
-                  <CardDescription>
-                    Generates a 6-digit OTP in Redis using CSPRNG + bcrypt(cost=10).
-                  </CardDescription>
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <CardTitle>OTP Verification Test</CardTitle>
+                      <CardDescription>
+                        {sbStep === "input" && "Enter a phone number or email to send an OTP."}
+                        {sbStep === "verify" && `Enter the 6-digit code sent to ${sbSendResult?.identifier || sbIdentifier}.`}
+                        {sbStep === "done" && "Verification completed and single-use token consumed."}
+                      </CardDescription>
+                    </div>
+                    <Badge variant={sbDeliver ? "success" : "outline"}>
+                      {sbDeliver ? "Live Delivery" : "Mock Mode"}
+                    </Badge>
+                  </div>
                 </CardHeader>
-                <CardContent>
-                  <form onSubmit={handleSandboxSend} className="space-y-3.5">
-                    <div className="grid grid-cols-2 gap-3">
+
+                <CardContent className="space-y-4">
+                  {/* STEP 1: Enter Phone / Email & Send */}
+                  {sbStep === "input" && (
+                    <form onSubmit={handleSandboxSend} className="space-y-4">
                       <div className="space-y-1.5">
-                        <Label>Namespace</Label>
-                        <Input value={sbNamespace} onChange={(e) => setSbNamespace(e.target.value)} />
+                        <Label>Channel</Label>
+                        <div className="grid grid-cols-2 gap-2">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={sbChannel === "sms" ? "default" : "outline"}
+                            onClick={() => {
+                              setSbChannel("sms")
+                              if (!sbIdentifier.startsWith("+")) setSbIdentifier("+919876543210")
+                            }}
+                          >
+                            <Smartphone className="h-3.5 w-3.5" /> Phone (SMS)
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant={sbChannel === "email" ? "default" : "outline"}
+                            onClick={() => {
+                              setSbChannel("email")
+                              if (!sbIdentifier.includes("@")) setSbIdentifier("test@example.com")
+                            }}
+                          >
+                            <Mail className="h-3.5 w-3.5" /> Email
+                          </Button>
+                        </div>
                       </div>
+
                       <div className="space-y-1.5">
-                        <Label>Purpose</Label>
-                        <Input value={sbPurpose} onChange={(e) => setSbPurpose(e.target.value)} />
+                        <Label>{sbChannel === "sms" ? "Mobile Number (E.164)" : "Email Address"}</Label>
+                        <Input
+                          type={sbChannel === "email" ? "email" : "tel"}
+                          placeholder={sbChannel === "sms" ? "+919876543210" : "you@example.com"}
+                          value={sbIdentifier}
+                          onChange={(e) => setSbIdentifier(e.target.value)}
+                          required
+                        />
                       </div>
-                    </div>
 
-                    <div className="space-y-1.5">
-                      <Label>Channel</Label>
-                      <div className="grid grid-cols-2 gap-2">
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant={sbChannel === "sms" ? "default" : "outline"}
-                          onClick={() => {
-                            setSbChannel("sms")
-                            setSbIdentifier("+919876543210")
-                          }}
-                        >
-                          <Smartphone className="h-3.5 w-3.5" /> SMS
-                        </Button>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant={sbChannel === "email" ? "default" : "outline"}
-                          onClick={() => {
-                            setSbChannel("email")
-                            setSbIdentifier("test@example.com")
-                          }}
-                        >
-                          <Mail className="h-3.5 w-3.5" /> Email
-                        </Button>
+                      <div className="grid grid-cols-2 gap-3">
+                        <div className="space-y-1.5">
+                          <Label>Namespace</Label>
+                          <Input value={sbNamespace} onChange={(e) => setSbNamespace(e.target.value)} />
+                        </div>
+                        <div className="space-y-1.5">
+                          <Label>Purpose</Label>
+                          <Input value={sbPurpose} onChange={(e) => setSbPurpose(e.target.value)} />
+                        </div>
                       </div>
-                    </div>
 
-                    <div className="space-y-1.5">
-                      <Label>{sbChannel === "sms" ? "Phone (E.164)" : "Email Address"}</Label>
-                      <Input value={sbIdentifier} onChange={(e) => setSbIdentifier(e.target.value)} required />
-                    </div>
+                      <label className="flex items-center gap-2.5 rounded-lg border bg-secondary/30 p-3 text-xs cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={sbDeliver}
+                          onChange={(e) => setSbDeliver(e.target.checked)}
+                        />
+                        <div>
+                          <p className="font-medium text-foreground">Deliver to physical device (Live Provider)</p>
+                          <p className="text-muted-foreground">
+                            Sends a real SMS/email via configured provider. No OTP preview will be shown.
+                          </p>
+                        </div>
+                      </label>
 
-                    <label className="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer">
-                      <input type="checkbox" checked={sbDeliver} onChange={(e) => setSbDeliver(e.target.checked)} />
-                      Dispatch via live provider (unchecked = safe local mock preview)
-                    </label>
-
-                    <Button type="submit" className="w-full" disabled={sbBusy}>
-                      {sbBusy ? "Generating..." : "Send Test OTP"}
-                    </Button>
-                  </form>
-
-                  {sbSendResult && (
-                    <div className="mt-4 rounded-lg border bg-secondary/40 p-3 space-y-2 text-xs">
-                      <div className="flex items-center justify-between">
-                        <span className="text-muted-foreground font-medium">Delivery Mode</span>
-                        <Badge variant="outline">{sbSendResult.deliveryStatus}</Badge>
-                      </div>
-                      {sbSendResult.sandboxOtpPreview && (
-                        <div className="flex items-center justify-between rounded-md bg-emerald-500/10 border border-emerald-500/30 px-3 py-2">
-                          <span className="text-emerald-600 dark:text-emerald-300 font-medium">Sandbox OTP Preview</span>
-                          <span className="font-mono text-base font-bold tracking-widest text-emerald-600 dark:text-emerald-400">
-                            {sbSendResult.sandboxOtpPreview}
-                          </span>
+                      {sbSendResult && !sbSendResult.success && (
+                        <div className="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-500 space-y-1">
+                          <p className="font-semibold">Delivery Failed ({sbSendResult.deliveryStatus})</p>
+                          <p className="font-mono break-all">{sbSendResult.error || sbSendResult.message}</p>
                         </div>
                       )}
-                      <pre className="overflow-x-auto text-[11px] text-muted-foreground bg-card p-2 rounded border">
-                        {JSON.stringify(sbSendResult, null, 2)}
-                      </pre>
-                    </div>
-                  )}
-                </CardContent>
-              </Card>
 
-              <Card>
-                <CardHeader>
-                  <CardTitle>2. Validate / Verify OTP</CardTitle>
-                  <CardDescription>
-                    Executes atomic Redis Lua attempt reservation and single-use consumption.
-                  </CardDescription>
-                </CardHeader>
-                <CardContent>
-                  <form onSubmit={handleSandboxVerify} className="space-y-4">
-                    <div className="space-y-1.5">
-                      <Label>OTP Session ID (otpId)</Label>
-                      <Input
-                        className="font-mono text-xs"
-                        placeholder="otp_..."
-                        value={sbOtpID}
-                        onChange={(e) => setSbOtpID(e.target.value)}
-                        required
-                      />
-                    </div>
-                    <div className="space-y-1.5">
-                      <Label>6-Digit OTP Code</Label>
-                      <Input
-                        placeholder="000000"
-                        className="font-mono tracking-widest text-lg"
-                        value={sbOtpInput}
-                        onChange={(e) => setSbOtpInput(e.target.value)}
-                        required
-                      />
-                    </div>
-                    <div className="flex gap-2">
-                      <Button type="submit" className="flex-1" disabled={sbBusy}>Verify OTP</Button>
-                      <Button type="button" variant="outline" disabled={sbBusy} onClick={() => setSbOtpInput("000000")}>
-                        Test Wrong
+                      <Button type="submit" className="w-full" disabled={sbBusy}>
+                        {sbBusy ? "Sending OTP..." : `Send ${sbChannel === "sms" ? "SMS" : "Email"} OTP`}
                       </Button>
+                    </form>
+                  )}
+
+                  {/* STEP 2: Enter OTP Manually & Verify */}
+                  {sbStep === "verify" && (
+                    <form onSubmit={handleSandboxVerify} className="space-y-4">
+                      <div className="rounded-xl border bg-secondary/30 p-3.5 flex items-center justify-between gap-2 text-xs">
+                        <div>
+                          <p className="text-muted-foreground">Sent to</p>
+                          <p className="font-mono font-semibold text-sm">{sbSendResult?.identifier || sbIdentifier}</p>
+                          <p className="text-[11px] text-muted-foreground mt-0.5">
+                            Via <span className="font-mono">{sbSendResult?.provider || sbSendResult?.deliveryStatus}</span>
+                          </p>
+                        </div>
+                        {sbCountdown > 0 && (
+                          <Badge variant="outline" className="font-mono">
+                            {Math.floor(sbCountdown / 60)}:{String(sbCountdown % 60).padStart(2, "0")}
+                          </Badge>
+                        )}
+                      </div>
+
+                      {sbSendResult?.sandboxOtpPreview && (
+                        <div className="flex items-center justify-between gap-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 px-3 py-2.5 text-xs">
+                          <div>
+                            <p className="text-[11px] text-emerald-700 dark:text-emerald-300 font-medium">Mock Mode OTP</p>
+                            <p className="font-mono text-base font-bold tracking-widest text-emerald-600 dark:text-emerald-400">
+                              {sbSendResult.sandboxOtpPreview}
+                            </p>
+                          </div>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => setSbOtpInput(sbSendResult.sandboxOtpPreview)}
+                          >
+                            Fill Code
+                          </Button>
+                        </div>
+                      )}
+
+                      <div className="space-y-1.5">
+                        <Label>Enter 6-Digit OTP</Label>
+                        <Input
+                          placeholder="000000"
+                          maxLength={6}
+                          autoFocus
+                          className="font-mono tracking-[0.4em] text-center text-xl h-12"
+                          value={sbOtpInput}
+                          onChange={(e) => setSbOtpInput(e.target.value)}
+                          required
+                        />
+                      </div>
+
+                      {sbVerifyResult && !sbVerifyResult.valid && (
+                        <div className="flex items-center gap-2 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2.5 text-xs text-red-500">
+                          <XCircle className="h-4 w-4 shrink-0" />
+                          <span>Invalid or expired OTP ({sbVerifyResult.error}). Check the code and try again.</span>
+                        </div>
+                      )}
+
+                      <div className="flex gap-2">
+                        <Button type="submit" className="flex-1" disabled={sbBusy}>
+                          {sbBusy ? "Verifying..." : "Verify OTP"}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          disabled={sbBusy}
+                          onClick={handleSandboxSend as any}
+                        >
+                          Resend
+                        </Button>
+                      </div>
+
+                      <div className="flex items-center justify-between pt-1 text-xs">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSbStep("input")
+                            setSbVerifyResult(null)
+                            setSbOtpInput("")
+                            setSbCountdown(0)
+                          }}
+                          className="text-muted-foreground hover:text-foreground underline"
+                        >
+                          ← Change {sbChannel === "sms" ? "Number" : "Email"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSbShowRawSend((v) => !v)}
+                          className="text-muted-foreground hover:text-foreground underline"
+                        >
+                          {sbShowRawSend ? "Hide Details" : "Session Details"}
+                        </button>
+                      </div>
+
+                      {sbShowRawSend && sbSendResult && (
+                        <pre className="overflow-x-auto text-[11px] text-muted-foreground bg-card p-2.5 rounded border">
+                          {JSON.stringify(sbSendResult, null, 2)}
+                        </pre>
+                      )}
+                    </form>
+                  )}
+
+                  {/* STEP 3: Verified Result */}
+                  {sbStep === "done" && (
+                    <div className="space-y-4">
+                      <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-5 text-center space-y-2">
+                        <CheckCircle2 className="h-10 w-10 text-emerald-500 mx-auto" />
+                        <h3 className="text-base font-bold text-emerald-700 dark:text-emerald-300">
+                          OTP Verified Successfully
+                        </h3>
+                        <p className="text-xs text-muted-foreground">
+                          <span className="font-mono font-medium text-foreground">{sbVerifyResult?.identifier || sbIdentifier}</span>{" "}
+                          verified for <span className="font-medium">{sbVerifyResult?.purpose || sbPurpose}</span>. Token consumed (single-use).
+                        </p>
+                      </div>
+
                       <Button
                         type="button"
-                        variant="ghost"
+                        className="w-full"
+                        variant="outline"
                         onClick={() => {
+                          setSbStep("input")
                           setSbSendResult(null)
                           setSbVerifyResult(null)
                           setSbOtpID("")
                           setSbOtpInput("")
+                          setSbCountdown(0)
                         }}
                       >
-                        Clear
+                        Test Another {sbChannel === "sms" ? "Number" : "Email"}
                       </Button>
-                    </div>
-                  </form>
-
-                  {sbVerifyResult && (
-                    <div className="mt-4 rounded-lg border bg-secondary/40 p-3.5 space-y-2">
-                      <div className="flex items-center gap-2">
-                        {sbVerifyResult.valid ? (
-                          <>
-                            <CheckCircle2 className="h-4 w-4 text-emerald-500" />
-                            <span className="text-sm font-semibold text-emerald-600 dark:text-emerald-400">
-                              OTP Verified (Single-Use Consumed)
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <XCircle className="h-4 w-4 text-red-500" />
-                            <span className="text-sm font-semibold text-red-500">
-                              Verification Failed: {sbVerifyResult.error}
-                            </span>
-                          </>
-                        )}
-                      </div>
-                      <pre className="overflow-x-auto text-[11px] text-muted-foreground bg-card p-2 rounded border">
-                        {JSON.stringify(sbVerifyResult, null, 2)}
-                      </pre>
                     </div>
                   )}
                 </CardContent>
@@ -931,78 +1078,208 @@ export default function App() {
             </div>
           )}
 
-          {/* AUDIT LOGS */}
-          {nav === "logs" && (
-            <Card>
-              <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
-                <div>
-                  <CardTitle>OTP Audit Logs</CardTitle>
-                  <CardDescription>
-                    PII-safe event stream (identifiers stored as truncated HMAC-SHA256 digests).
-                  </CardDescription>
+          {/* DB HISTORY & AUDIT LOGS */}
+          {nav === "logs" && (() => {
+            const sentCount = logs.filter((l) => l.status === "sent").length
+            const verifiedCount = logs.filter((l) => l.status === "verified").length
+            const failedCount = logs.filter((l) => l.status === "failed").length
+            const pageSize = 25
+            const currentPage = Math.floor(logOffset / pageSize) + 1
+            const totalPages = Math.max(1, Math.ceil(logTotal / pageSize))
+
+            return (
+              <div className="space-y-4">
+                <div className="grid gap-3 grid-cols-2 lg:grid-cols-4">
+                  <Card>
+                    <CardContent className="p-4">
+                      <p className="text-xs text-muted-foreground">Total DB Records</p>
+                      <p className="text-2xl font-bold mt-1">{logTotal}</p>
+                    </CardContent>
+                  </Card>
+                  <Card>
+                    <CardContent className="p-4">
+                      <p className="text-xs text-muted-foreground">Sent (Page)</p>
+                      <p className="text-2xl font-bold text-primary mt-1">{sentCount}</p>
+                    </CardContent>
+                  </Card>
+                  <Card>
+                    <CardContent className="p-4">
+                      <p className="text-xs text-muted-foreground">Verified (Page)</p>
+                      <p className="text-2xl font-bold text-emerald-500 mt-1">{verifiedCount}</p>
+                    </CardContent>
+                  </Card>
+                  <Card>
+                    <CardContent className="p-4">
+                      <p className="text-xs text-muted-foreground">Failed (Page)</p>
+                      <p className="text-2xl font-bold text-red-500 mt-1">{failedCount}</p>
+                    </CardContent>
+                  </Card>
                 </div>
-                <div className="flex items-center gap-2">
-                  <select
-                    aria-label="Filter logs by status"
-                    value={logStatusFilter}
-                    onChange={(e) => {
-                      setLogStatusFilter(e.target.value)
-                      loadLogs(e.target.value)
-                    }}
-                    className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
-                  >
-                    <option value="">All Statuses</option>
-                    <option value="sent">sent</option>
-                    <option value="verified">verified</option>
-                    <option value="failed">failed</option>
-                  </select>
-                  <Button variant="outline" size="sm" onClick={() => loadLogs()}>
-                    <RefreshCw className="h-3.5 w-3.5" /> Refresh
-                  </Button>
-                </div>
-              </CardHeader>
-              <CardContent>
-                {logs.length === 0 ? (
-                  <p className="text-xs text-muted-foreground py-8 text-center">
-                    No OTP events recorded yet. Send or verify a test OTP in the Sandbox to see live logs here.
-                  </p>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-xs">
-                      <thead>
-                        <tr className="border-b text-left text-muted-foreground">
-                          <th className="pb-2.5 font-medium">Time</th>
-                          <th className="pb-2.5 font-medium">OTP ID</th>
-                          <th className="pb-2.5 font-medium">Namespace</th>
-                          <th className="pb-2.5 font-medium">Identifier Hash</th>
-                          <th className="pb-2.5 font-medium">Provider</th>
-                          <th className="pb-2.5 font-medium">Status</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y">
-                        {logs.map((l, idx) => (
-                          <tr key={`${l.otpId}-${idx}`}>
-                            <td className="py-2.5 text-muted-foreground whitespace-nowrap">
-                              {new Date(l.sentAt).toLocaleTimeString()}
-                            </td>
-                            <td className="py-2.5 font-mono">{l.otpId.slice(0, 14)}…</td>
-                            <td className="py-2.5">{l.namespace}</td>
-                            <td className="py-2.5 font-mono text-muted-foreground">{l.identifierHash}</td>
-                            <td className="py-2.5">{l.provider || "-"}</td>
-                            <td className="py-2.5">
-                              <Badge variant={l.status === "verified" ? "success" : l.status === "failed" ? "destructive" : "outline"}>
-                                {l.status}
-                              </Badge>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </CardContent>
-            </Card>
-          )}
+
+                <Card>
+                  <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <CardTitle>DB History & Audit Logs</CardTitle>
+                        <Badge variant={logSource === "memory" ? "outline" : "success"}>
+                          {logSource === "sqlite" ? "SQLite DB" : logSource === "postgres" ? "Postgres DB" : "In-Memory"}
+                        </Badge>
+                      </div>
+                      <CardDescription>
+                        Persisted PII-safe event history (identifiers stored as truncated HMAC-SHA256 digests).
+                      </CardDescription>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Input
+                        placeholder="Search OTP ID or namespace..."
+                        value={logSearch}
+                        onChange={(e) => {
+                          setLogSearch(e.target.value)
+                          loadLogs(logStatusFilter, logChannelFilter, e.target.value, 0)
+                        }}
+                        className="h-8 w-48 text-xs"
+                      />
+                      <select
+                        aria-label="Filter logs by channel"
+                        value={logChannelFilter}
+                        onChange={(e) => {
+                          setLogChannelFilter(e.target.value)
+                          loadLogs(logStatusFilter, e.target.value, logSearch, 0)
+                        }}
+                        className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
+                      >
+                        <option value="">All Channels</option>
+                        <option value="sms">sms</option>
+                        <option value="email">email</option>
+                      </select>
+                      <select
+                        aria-label="Filter logs by status"
+                        value={logStatusFilter}
+                        onChange={(e) => {
+                          setLogStatusFilter(e.target.value)
+                          loadLogs(e.target.value, logChannelFilter, logSearch, 0)
+                        }}
+                        className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
+                      >
+                        <option value="">All Statuses</option>
+                        <option value="sent">sent</option>
+                        <option value="verified">verified</option>
+                        <option value="failed">failed</option>
+                        <option value="resent">resent</option>
+                      </select>
+                      <Button variant="outline" size="sm" onClick={exportLogsCSV} disabled={logs.length === 0}>
+                        Export CSV
+                      </Button>
+                      <Button variant="outline" size="sm" onClick={() => loadLogs()}>
+                        <RefreshCw className="h-3.5 w-3.5" /> Refresh
+                      </Button>
+                    </div>
+                  </CardHeader>
+                  <CardContent className="space-y-4">
+                    {logs.length === 0 ? (
+                      <p className="text-xs text-muted-foreground py-8 text-center">
+                        No matching OTP records found in {logSource === "memory" ? "memory" : "the database"}.
+                      </p>
+                    ) : (
+                      <>
+                        {/* Mobile Card View */}
+                        <div className="space-y-2.5 md:hidden">
+                          {logs.map((l, idx) => (
+                            <div key={`m-${l.otpId}-${idx}`} className="rounded-xl border bg-secondary/20 p-3 space-y-2 text-xs">
+                              <div className="flex items-center justify-between">
+                                <span className="font-mono font-semibold">{l.namespace}</span>
+                                <div className="flex items-center gap-1.5">
+                                  {l.channel && <Badge variant="outline">{l.channel}</Badge>}
+                                  <Badge variant={l.status === "verified" ? "success" : l.status === "failed" ? "destructive" : "outline"}>
+                                    {l.status}
+                                  </Badge>
+                                </div>
+                              </div>
+                              <div className="flex items-center justify-between text-muted-foreground">
+                                <span className="font-mono">{l.otpId.slice(0, 14)}…</span>
+                                <span>{new Date(l.sentAt).toLocaleString()}</span>
+                              </div>
+                              {l.errorMessage && (
+                                <p className="text-red-500 font-mono text-[11px]">Error: {l.errorMessage}</p>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+
+                        {/* Desktop Table View */}
+                        <div className="hidden md:block overflow-x-auto">
+                          <table className="w-full text-xs">
+                            <thead>
+                              <tr className="border-b text-left text-muted-foreground">
+                                <th className="pb-2.5 font-medium">Date & Time</th>
+                                <th className="pb-2.5 font-medium">OTP ID</th>
+                                <th className="pb-2.5 font-medium">Namespace</th>
+                                <th className="pb-2.5 font-medium">Channel</th>
+                                <th className="pb-2.5 font-medium">Identifier Hash</th>
+                                <th className="pb-2.5 font-medium">Provider</th>
+                                <th className="pb-2.5 font-medium">Status</th>
+                                <th className="pb-2.5 font-medium">Details</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y">
+                              {logs.map((l, idx) => (
+                                <tr key={`${l.otpId}-${idx}`} className="hover:bg-secondary/30 transition-colors">
+                                  <td className="py-2.5 text-muted-foreground whitespace-nowrap">
+                                    {new Date(l.sentAt).toLocaleString()}
+                                  </td>
+                                  <td className="py-2.5 font-mono">{l.otpId.slice(0, 14)}…</td>
+                                  <td className="py-2.5 font-medium">{l.namespace}</td>
+                                  <td className="py-2.5">
+                                    <Badge variant="outline">{l.channel || "-"}</Badge>
+                                  </td>
+                                  <td className="py-2.5 font-mono text-muted-foreground">{l.identifierHash || "-"}</td>
+                                  <td className="py-2.5">{l.provider || "-"}</td>
+                                  <td className="py-2.5">
+                                    <Badge variant={l.status === "verified" ? "success" : l.status === "failed" ? "destructive" : "outline"}>
+                                      {l.status}
+                                    </Badge>
+                                  </td>
+                                  <td className="py-2.5 text-red-500 font-mono">
+                                    {l.errorMessage || "—"}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+
+                        {/* Pagination */}
+                        <div className="flex items-center justify-between pt-2 border-t text-xs text-muted-foreground">
+                          <span>
+                            Showing {logOffset + 1}–{Math.min(logOffset + pageSize, logTotal)} of {logTotal} records
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={logOffset === 0}
+                              onClick={() => loadLogs(logStatusFilter, logChannelFilter, logSearch, Math.max(0, logOffset - pageSize))}
+                            >
+                              Previous
+                            </Button>
+                            <span>Page {currentPage} / {totalPages}</span>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={logOffset + pageSize >= logTotal}
+                              onClick={() => loadLogs(logStatusFilter, logChannelFilter, logSearch, logOffset + pageSize)}
+                            >
+                              Next
+                            </Button>
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </CardContent>
+                </Card>
+              </div>
+            )
+          })()}
 
           {/* APPS & API KEYS */}
           {nav === "apps" && (
@@ -1064,57 +1341,85 @@ export default function App() {
                   </Button>
                 </CardHeader>
                 <CardContent>
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-sm">
-                      <thead>
-                        <tr className="border-b text-left text-xs text-muted-foreground">
-                          <th className="pb-3 font-medium">Namespace</th>
-                          <th className="pb-3 font-medium">Name</th>
-                          <th className="pb-3 font-medium">Channels</th>
-                          <th className="pb-3 font-medium">Status</th>
-                          <th className="pb-3 font-medium text-right">Actions</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y">
-                        {apps.map((a) => (
-                          <tr key={a.namespace}>
-                            <td className="py-3 font-mono text-xs">{a.namespace}</td>
-                            <td className="py-3">{a.name || "-"}</td>
-                            <td className="py-3">
-                              <div className="flex gap-1">
-                                {(a.allowed_channels || []).map((c) => (
-                                  <Badge key={c} variant="outline">{c}</Badge>
-                                ))}
+                  {apps.length === 0 ? (
+                    <p className="text-xs text-muted-foreground py-6 text-center">No applications registered yet.</p>
+                  ) : (
+                    <div className="grid gap-3 md:grid-cols-2">
+                      {apps.map((a) => (
+                        <div key={a.namespace} className="rounded-xl border bg-secondary/20 p-4 flex flex-col justify-between gap-3">
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <div className="flex items-center gap-2">
+                                <span className={`h-2 w-2 rounded-full ${a.is_active ? "bg-emerald-500" : "bg-red-500"}`} />
+                                <h4 className="font-semibold text-sm">{a.name || a.namespace}</h4>
                               </div>
-                            </td>
-                            <td className="py-3">
-                              <Badge variant={a.is_active ? "success" : "destructive"}>
-                                {a.is_active ? "Active" : "Disabled"}
-                              </Badge>
-                            </td>
-                            <td className="py-3 text-right space-x-2">
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                disabled={!hasPerm("apps:write")}
-                                onClick={() => handleToggleApp(a.namespace, !a.is_active)}
-                              >
-                                {a.is_active ? "Disable" : "Enable"}
-                              </Button>
+                              <div className="flex items-center gap-1.5 mt-1">
+                                <span className="font-mono text-xs text-muted-foreground">{a.namespace}</span>
+                                <button
+                                  type="button"
+                                  className="text-muted-foreground hover:text-foreground"
+                                  aria-label={`Copy namespace ${a.namespace}`}
+                                  onClick={() => copyText(`ns-${a.namespace}`, a.namespace)}
+                                >
+                                  <Copy className="h-3 w-3" />
+                                </button>
+                                {copiedId === `ns-${a.namespace}` && (
+                                  <span className="text-[10px] text-emerald-500">Copied</span>
+                                )}
+                              </div>
+                            </div>
+                            <Badge variant={a.is_active ? "success" : "destructive"}>
+                              {a.is_active ? "Active" : "Disabled"}
+                            </Badge>
+                          </div>
+
+                          <div className="flex flex-wrap gap-1.5">
+                            {(a.allowed_channels || []).map((c) => (
+                              <Badge key={c} variant="outline">{c}</Badge>
+                            ))}
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={!hasPerm("apps:write")}
+                              onClick={() => handleToggleApp(a.namespace, !a.is_active)}
+                            >
+                              {a.is_active ? "Disable" : "Enable"}
+                            </Button>
+                            {confirmRotateNs === a.namespace ? (
+                              <>
+                                <Button
+                                  size="sm"
+                                  variant="destructive"
+                                  onClick={() => handleRotate(a.namespace)}
+                                >
+                                  Confirm Rotate
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={() => setConfirmRotateNs(null)}
+                                >
+                                  Cancel
+                                </Button>
+                              </>
+                            ) : (
                               <Button
                                 size="sm"
                                 variant="destructive"
                                 disabled={!hasPerm("apps:rotate")}
-                                onClick={() => handleRotate(a.namespace)}
+                                onClick={() => setConfirmRotateNs(a.namespace)}
                               >
                                 Rotate Key
                               </Button>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </CardContent>
               </Card>
             </div>
@@ -1125,78 +1430,121 @@ export default function App() {
             <div className="space-y-4">
               <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                 <Card>
-                  <CardContent className="p-4">
-                    <p className="text-xs text-muted-foreground">Redis Store</p>
-                    <p className="text-base font-bold text-emerald-500 mt-1">{alerts?.redis || "connected"}</p>
+                  <CardContent className="p-4 flex items-center justify-between">
+                    <div>
+                      <p className="text-xs text-muted-foreground">Redis Store</p>
+                      <p className="text-base font-bold text-emerald-500 mt-1">{alerts?.redis || "connected"}</p>
+                    </div>
+                    <Badge variant="success">Healthy</Badge>
                   </CardContent>
                 </Card>
                 <Card>
-                  <CardContent className="p-4">
-                    <p className="text-xs text-muted-foreground">SMS Provider</p>
-                    <p className="text-base font-bold mt-1">{alerts?.smsProvider || "mock_sandbox"}</p>
+                  <CardContent className="p-4 flex items-center justify-between">
+                    <div>
+                      <p className="text-xs text-muted-foreground">SMS Provider</p>
+                      <p className="text-base font-bold mt-1">{alerts?.smsProvider || "mock_sandbox"}</p>
+                    </div>
+                    <Badge variant={alerts?.smsProvider && alerts.smsProvider !== "mock_sandbox" ? "success" : "outline"}>
+                      {alerts?.smsProvider && alerts.smsProvider !== "mock_sandbox" ? "Live" : "Mock"}
+                    </Badge>
                   </CardContent>
                 </Card>
                 <Card>
-                  <CardContent className="p-4">
-                    <p className="text-xs text-muted-foreground">Email Provider</p>
-                    <p className="text-base font-bold mt-1">{alerts?.emailProvider || "mock_sandbox"}</p>
+                  <CardContent className="p-4 flex items-center justify-between">
+                    <div>
+                      <p className="text-xs text-muted-foreground">Email Provider</p>
+                      <p className="text-base font-bold mt-1">{alerts?.emailProvider || "mock_sandbox"}</p>
+                    </div>
+                    <Badge variant={alerts?.emailProvider && alerts.emailProvider !== "mock_sandbox" ? "success" : "outline"}>
+                      {alerts?.emailProvider && alerts.emailProvider !== "mock_sandbox" ? "Live" : "Mock"}
+                    </Badge>
                   </CardContent>
                 </Card>
                 <Card>
-                  <CardContent className="p-4">
-                    <p className="text-xs text-muted-foreground">Telegram Alerts</p>
-                    <p className="text-base font-bold mt-1">
-                      {alerts?.telegramConfigured ? "Configured" : "Not Set"}
-                    </p>
+                  <CardContent className="p-4 flex items-center justify-between">
+                    <div>
+                      <p className="text-xs text-muted-foreground">Telegram Alerts</p>
+                      <p className="text-base font-bold mt-1">
+                        {alerts?.telegramConfigured ? "Configured" : "Not Set"}
+                      </p>
+                    </div>
+                    <Badge variant={alerts?.telegramConfigured ? "success" : "outline"}>
+                      {alerts?.telegramConfigured ? "Active" : "Optional"}
+                    </Badge>
                   </CardContent>
                 </Card>
               </div>
 
               <Card>
-                <CardHeader className="flex flex-row items-center justify-between gap-2">
+                <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
                   <div>
                     <CardTitle>Prometheus Alert Rules</CardTitle>
                     <CardDescription>Configured in deploy/alerts.yml & Alertmanager.</CardDescription>
                   </div>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={!hasPerm("apps:write")}
-                    onClick={handleTestAlert}
-                  >
-                    <Bell className="h-3.5 w-3.5" /> Send Test Alert
-                  </Button>
+                  <div className="flex items-center gap-2">
+                    <Button size="sm" variant="outline" onClick={loadAll}>
+                      <RefreshCw className="h-3.5 w-3.5" /> Refresh
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={!hasPerm("apps:write")}
+                      onClick={handleTestAlert}
+                    >
+                      <Bell className="h-3.5 w-3.5" /> Send Test Alert
+                    </Button>
+                  </div>
                 </CardHeader>
                 <CardContent className="space-y-3">
                   {alertTestMsg && (
                     <p className="text-xs bg-secondary/60 border rounded-md px-3 py-2">{alertTestMsg}</p>
                   )}
-                  <table className="w-full text-xs">
-                    <thead>
-                      <tr className="border-b text-left text-muted-foreground">
-                        <th className="pb-2.5 font-medium">Alert Rule</th>
-                        <th className="pb-2.5 font-medium">Trigger Condition</th>
-                        <th className="pb-2.5 font-medium">Severity</th>
-                        <th className="pb-2.5 font-medium">State</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y">
-                      {(alerts?.rules || []).map((rule) => (
-                        <tr key={rule.name}>
-                          <td className="py-2.5 font-mono font-medium">{rule.name}</td>
-                          <td className="py-2.5 text-muted-foreground">{rule.condition}</td>
-                          <td className="py-2.5">
-                            <Badge variant={rule.severity === "critical" ? "destructive" : "outline"}>
-                              {rule.severity}
-                            </Badge>
-                          </td>
-                          <td className="py-2.5">
+
+                  {/* Mobile Card View */}
+                  <div className="space-y-2.5 md:hidden">
+                    {(alerts?.rules || []).map((rule) => (
+                      <div key={`m-${rule.name}`} className="rounded-xl border bg-secondary/20 p-3 space-y-1.5 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono font-semibold">{rule.name}</span>
+                          <div className="flex gap-1.5">
+                            <Badge variant={rule.severity === "critical" ? "destructive" : "outline"}>{rule.severity}</Badge>
                             <Badge variant="success">{rule.state}</Badge>
-                          </td>
+                          </div>
+                        </div>
+                        <p className="font-mono text-[11px] text-muted-foreground break-all">{rule.condition}</p>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Desktop Table View */}
+                  <div className="hidden md:block overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="border-b text-left text-muted-foreground">
+                          <th className="pb-2.5 font-medium">Alert Rule</th>
+                          <th className="pb-2.5 font-medium">Trigger Condition</th>
+                          <th className="pb-2.5 font-medium">Severity</th>
+                          <th className="pb-2.5 font-medium">State</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody className="divide-y">
+                        {(alerts?.rules || []).map((rule) => (
+                          <tr key={rule.name} className="hover:bg-secondary/30 transition-colors">
+                            <td className="py-2.5 font-mono font-medium">{rule.name}</td>
+                            <td className="py-2.5 font-mono text-muted-foreground">{rule.condition}</td>
+                            <td className="py-2.5">
+                              <Badge variant={rule.severity === "critical" ? "destructive" : "outline"}>
+                                {rule.severity}
+                              </Badge>
+                            </td>
+                            <td className="py-2.5">
+                              <Badge variant="success">{rule.state}</Badge>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </CardContent>
               </Card>
             </div>

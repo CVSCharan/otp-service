@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"html/template"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -23,6 +25,11 @@ import (
 	"github.com/knadh/otpgateway/v3/web"
 	"github.com/knadh/stuffbin"
 	"github.com/zerodha/logf"
+
+	// SQLite driver
+	_ "github.com/mattn/go-sqlite3"
+	// PostgreSQL driver
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 // App is the global app context that groups the necessary
@@ -88,7 +95,59 @@ func main() {
 
 	// Initialize Phase 1 hardened v1 dependencies.
 	slogger := security.NewLogger(os.Getenv("LOG_LEVEL"), os.Getenv("LOG_FORMAT"), os.Stdout)
-	auditLogger := audit.NewAsyncLogger(audit.NoopStore{}, slogger, 1024)
+
+	// Initialize persistent audit store (SQLite or PostgreSQL).
+	// Falls back to NoopStore only if AUDIT_DRIVER=none is explicitly set.
+	auditDriver := os.Getenv("AUDIT_DRIVER")
+	if auditDriver == "" {
+		auditDriver = "sqlite" // default to SQLite for production
+	}
+
+	var auditStore audit.Store = audit.NoopStore{}
+	var sqlStore *audit.SQLStore
+	if auditDriver != "none" {
+		var db *sql.DB
+		var isPostgres bool
+		var err error
+
+		if auditDriver == "postgres" {
+			dbURL := os.Getenv("DATABASE_URL")
+			if dbURL == "" {
+				app.lo.Fatal("DATABASE_URL must be set when AUDIT_DRIVER=postgres")
+			}
+			db, err = sql.Open("pgx", dbURL)
+			isPostgres = true
+		} else { // sqlite
+			sqlitePath := os.Getenv("SQLITE_PATH")
+			if sqlitePath == "" {
+				sqlitePath = "./data/otp_audit.db"
+			}
+			if err := os.MkdirAll(filepath.Dir(sqlitePath), 0o750); err != nil {
+				app.lo.Fatal("failed to create sqlite data directory", "error", err)
+			}
+			db, err = sql.Open("sqlite3", sqlitePath+"?_journal_mode=WAL&_busy_timeout=5000")
+		}
+
+		if err != nil {
+			app.lo.Fatal("failed to open audit database", "error", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		sqlStore, err = audit.NewSQLStore(ctx, db, isPostgres)
+		if err != nil {
+			app.lo.Fatal("failed to initialize audit store", "error", err)
+		}
+		auditStore = sqlStore
+	}
+
+	auditLogger := audit.NewAsyncLogger(auditStore, slogger, 1024)
+	prunerCtx, prunerCancel := context.WithCancel(context.Background())
+	defer prunerCancel()
+	if sqlStore != nil {
+		audit.StartRetentionPruner(prunerCtx, auditStore, 90, slogger)
+	}
 	metricsReg := metrics.NewRegistry()
 
 	apiPepper := os.Getenv("API_KEY_PEPPER")
@@ -151,17 +210,20 @@ func main() {
 		sandbox := &admin.SandboxDeps{
 			SecRedis:  v1.secRedis,
 			AuditLog:  auditLogger,
+			AppDB:     sqlStore,
 			Providers: v1Providers,
 			OTPTTL:    app.constants.OtpTTL,
 		}
-		admin.NewHandler(
+		adminHandler := admin.NewHandler(
 			adminSecret,
 			apiPepper,
 			os.Getenv("ADMIN_EMAIL"),
 			os.Getenv("ADMIN_PASSWORD"),
 			v1Secrets,
 			sandbox,
-		).RegisterRoutes(r)
+		)
+		v1.secretLookup = adminHandler.LookupSecretHash
+		adminHandler.RegisterRoutes(r)
 		r.Handle("/admin/*", web.Handler())
 	}
 

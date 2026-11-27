@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -74,6 +75,7 @@ type AppRecord struct {
 type SandboxDeps struct {
 	SecRedis  *redisstore.SecurityExt
 	AuditLog  *audit.AsyncLogger
+	AppDB     *audit.SQLStore
 	Providers map[string]models.Provider
 	OTPTTL    time.Duration
 }
@@ -101,21 +103,57 @@ type loginTracker struct {
 
 // NewHandler creates an Admin API handler with Super Admin, Demo User, and optional Sandbox/Audit/Alerts.
 func NewHandler(adminSecret, apiKeyPepper, adminEmail, adminPass string, initialHashes map[string]string, sandbox *SandboxDeps) *Handler {
-	if adminEmail == "" {
-		adminEmail = "admin@otp.local"
-	}
-	if adminPass == "" {
-		adminPass = "Admin@123456"
+	if adminSecret != "" {
+		// Admin UI enabled — require explicit credentials (no silent defaults)
+		if adminEmail == "" {
+			panic("ADMIN_EMAIL must be set when ADMIN_SECRET is configured")
+		}
+		if adminPass == "" {
+			panic("ADMIN_PASSWORD must be set when ADMIN_SECRET is configured")
+		}
+		if len(adminPass) < 12 {
+			panic("ADMIN_PASSWORD must be at least 12 characters")
+		}
 	}
 
 	apps := make(map[string]*AppRecord, len(initialHashes))
+	if sandbox != nil && sandbox.AppDB != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		if persisted, err := sandbox.AppDB.LoadApps(ctx); err == nil {
+			for _, pa := range persisted {
+				apps[pa.Namespace] = &AppRecord{
+					Namespace:       pa.Namespace,
+					Name:            pa.Name,
+					AllowedChannels: pa.AllowedChannels,
+					IsActive:        pa.IsActive,
+					SecretHash:      pa.SecretHash,
+				}
+			}
+		}
+		cancel()
+	}
 	for ns, hash := range initialHashes {
-		apps[ns] = &AppRecord{
+		if _, exists := apps[ns]; exists {
+			continue
+		}
+		rec := &AppRecord{
 			Namespace:       ns,
 			Name:            ns,
 			AllowedChannels: []string{"sms", "email"},
 			IsActive:        true,
 			SecretHash:      hash,
+		}
+		apps[ns] = rec
+		if sandbox != nil && sandbox.AppDB != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = sandbox.AppDB.UpsertApp(ctx, audit.PersistedApp{
+				Namespace:       rec.Namespace,
+				Name:            rec.Name,
+				SecretHash:      rec.SecretHash,
+				AllowedChannels: rec.AllowedChannels,
+				IsActive:        rec.IsActive,
+			})
+			cancel()
 		}
 	}
 
@@ -548,15 +586,28 @@ func (h *Handler) handleStats(w http.ResponseWriter, _ *http.Request) {
 
 func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 	if h.sandbox == nil || h.sandbox.AuditLog == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"success": true, "logs": []any{}})
+		writeJSON(w, http.StatusOK, map[string]any{"success": true, "logs": []any{}, "total": 0, "limit": 25, "offset": 0, "source": "none"})
 		return
 	}
 
-	nsFilter := strings.TrimSpace(r.URL.Query().Get("namespace"))
-	chFilter := strings.TrimSpace(r.URL.Query().Get("channel"))
-	stFilter := strings.TrimSpace(r.URL.Query().Get("status"))
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 || limit > 200 {
+		limit = 25
+	}
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	if offset < 0 {
+		offset = 0
+	}
 
-	events := h.sandbox.AuditLog.Recent(200)
+	page := h.sandbox.AuditLog.Query(r.Context(), audit.LogFilter{
+		Namespace: strings.TrimSpace(r.URL.Query().Get("namespace")),
+		Channel:   strings.TrimSpace(r.URL.Query().Get("channel")),
+		Status:    strings.TrimSpace(r.URL.Query().Get("status")),
+		Search:    strings.TrimSpace(r.URL.Query().Get("search")),
+		Limit:     limit,
+		Offset:    offset,
+	})
+
 	type logRow struct {
 		OTPID          string    `json:"otpId"`
 		Namespace      string    `json:"namespace"`
@@ -568,17 +619,8 @@ func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 		ErrorMessage   string    `json:"errorMessage,omitempty"`
 		SentAt         time.Time `json:"sentAt"`
 	}
-	out := make([]logRow, 0, len(events))
-	for _, ev := range events {
-		if nsFilter != "" && ev.Namespace != nsFilter {
-			continue
-		}
-		if chFilter != "" && ev.Channel != chFilter {
-			continue
-		}
-		if stFilter != "" && ev.Status != stFilter {
-			continue
-		}
+	out := make([]logRow, 0, len(page.Events))
+	for _, ev := range page.Events {
 		idHash := ev.IdentifierHash
 		if len(idHash) > 16 {
 			idHash = idHash[:16] + "…"
@@ -595,7 +637,14 @@ func (h *Handler) handleLogs(w http.ResponseWriter, r *http.Request) {
 			SentAt:         ev.SentAt,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "logs": out})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success": true,
+		"logs":    out,
+		"total":   page.Total,
+		"limit":   limit,
+		"offset":  offset,
+		"source":  page.Source,
+	})
 }
 
 func (h *Handler) handleAlerts(w http.ResponseWriter, _ *http.Request) {
@@ -697,41 +746,52 @@ func (h *Handler) sandboxSend(w http.ResponseWriter, r *http.Request) {
 	}
 
 	deliveryStatus := "mock_preview"
+	deliveryErr := ""
 	provName := "sandbox_mock"
 	if req.Deliver {
 		if prov, ok := h.sandbox.Providers[req.Channel]; ok {
 			provName = prov.ID()
 			if err := prov.Push(models.OTP{Namespace: req.Namespace, ID: otpID, To: normID, OTP: otpCode}, "Sandbox OTP", nil); err != nil {
-				deliveryStatus = "delivery_failed: " + err.Error()
+				deliveryStatus = "delivery_failed"
+				deliveryErr = err.Error()
 			} else {
 				deliveryStatus = "delivered_via_" + prov.ID()
 			}
 		} else {
 			deliveryStatus = "no_live_provider_configured"
+			deliveryErr = "No live provider configured for channel: " + req.Channel
 		}
 	}
 
 	if h.sandbox.AuditLog != nil {
 		now := time.Now()
+		status := audit.StatusSent
+		if deliveryErr != "" {
+			status = audit.StatusFailed
+		}
 		h.sandbox.AuditLog.Log(audit.Event{
 			OTPID: otpID, Namespace: req.Namespace,
 			IdentifierHash: security.HMACSHA256Hex(normID, h.apiKeyPepper),
 			Channel:        req.Channel, Purpose: req.Purpose,
-			Status: audit.StatusSent, Provider: provName,
+			Status: status, Provider: provName, ErrorMessage: deliveryErr,
 			SentAt: now, ExpiresAt: now.Add(ttl),
 		})
 	}
 
 	resp := map[string]any{
-		"success":        true,
+		"success":        deliveryErr == "",
 		"otpId":          otpID,
 		"namespace":      req.Namespace,
 		"channel":        req.Channel,
 		"identifier":     normID,
 		"expiresIn":      int(ttl.Seconds()),
 		"deliveryStatus": deliveryStatus,
+		"provider":       provName,
 	}
-	if !req.Deliver || !strings.HasPrefix(deliveryStatus, "delivered_via_") {
+	if deliveryErr != "" {
+		resp["error"] = deliveryErr
+	}
+	if !req.Deliver {
 		resp["sandboxOtpPreview"] = otpCode
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -746,6 +806,7 @@ func (h *Handler) sandboxVerify(w http.ResponseWriter, r *http.Request) {
 		Namespace string `json:"namespace"`
 		OTPID     string `json:"otpId"`
 		OTP       string `json:"otp"`
+		Channel   string `json:"channel"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.OTPID == "" || req.OTP == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "VALIDATION_ERROR", "message": "otpId and otp are required"})
@@ -755,6 +816,25 @@ func (h *Handler) sandboxVerify(w http.ResponseWriter, r *http.Request) {
 		req.Namespace = "sandbox"
 	}
 
+	logFailure := func(ident, purpose, reason string) {
+		if h.sandbox.AuditLog == nil {
+			return
+		}
+		now := time.Now()
+		idHash := ""
+		if ident != "" {
+			idHash = security.HMACSHA256Hex(ident, h.apiKeyPepper)
+		}
+		h.sandbox.AuditLog.Log(audit.Event{
+			OTPID: req.OTPID, Namespace: req.Namespace,
+			IdentifierHash: idHash,
+			Channel:        req.Channel,
+			Purpose:        purpose, Status: audit.StatusFailed,
+			Provider: "sandbox_mock", ErrorMessage: reason,
+			SentAt: now, ExpiresAt: now,
+		})
+	}
+
 	tokenKey := "otp:token:" + req.OTPID
 	hash, ident, purpose, status, err := h.sandbox.SecRedis.ReserveVerifyAttempt(r.Context(), tokenKey, req.Namespace, 5)
 	if err != nil {
@@ -762,15 +842,18 @@ func (h *Handler) sandboxVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if status != "OK" {
+		logFailure(ident, purpose, status)
 		writeJSON(w, http.StatusOK, map[string]any{"success": true, "valid": false, "error": status})
 		return
 	}
 	if !security.VerifyOTPHash(hash, req.OTP) {
+		logFailure(ident, purpose, "INVALID_OTP")
 		writeJSON(w, http.StatusOK, map[string]any{"success": true, "valid": false, "error": "INVALID"})
 		return
 	}
 	consumed, err := h.sandbox.SecRedis.ConsumeToken(r.Context(), tokenKey)
 	if err != nil || !consumed {
+		logFailure(ident, purpose, "EXPIRED_OR_ALREADY_USED")
 		writeJSON(w, http.StatusOK, map[string]any{"success": true, "valid": false, "error": "EXPIRED_OR_ALREADY_USED"})
 		return
 	}
@@ -780,6 +863,7 @@ func (h *Handler) sandboxVerify(w http.ResponseWriter, r *http.Request) {
 		h.sandbox.AuditLog.Log(audit.Event{
 			OTPID: req.OTPID, Namespace: req.Namespace,
 			IdentifierHash: security.HMACSHA256Hex(ident, h.apiKeyPepper),
+			Channel:        req.Channel,
 			Purpose:        purpose, Status: audit.StatusVerified,
 			Provider: "sandbox_mock", SentAt: now, VerifiedAt: &now, ExpiresAt: now,
 		})
@@ -834,6 +918,31 @@ func (h *Handler) listApps(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "apps": list})
 }
 
+// LookupSecretHash returns the active HMAC-SHA256 secret digest for a namespace,
+// allowing /api/v1/otp/* to reflect apps created, disabled, or rotated in the Admin UI.
+func (h *Handler) LookupSecretHash(namespace string) (string, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	app, ok := h.apps[namespace]
+	if !ok || !app.IsActive {
+		return "", false
+	}
+	return app.SecretHash, true
+}
+
+func (h *Handler) persistApp(ctx context.Context, app *AppRecord) {
+	if h.sandbox == nil || h.sandbox.AppDB == nil || app == nil {
+		return
+	}
+	_ = h.sandbox.AppDB.UpsertApp(ctx, audit.PersistedApp{
+		Namespace:       app.Namespace,
+		Name:            app.Name,
+		SecretHash:      app.SecretHash,
+		AllowedChannels: app.AllowedChannels,
+		IsActive:        app.IsActive,
+	})
+}
+
 func (h *Handler) createApp(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Namespace       string   `json:"namespace"`
@@ -860,14 +969,16 @@ func (h *Handler) createApp(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "ALREADY_EXISTS"})
 		return
 	}
-	h.apps[req.Namespace] = &AppRecord{
+	rec := &AppRecord{
 		Namespace:       req.Namespace,
 		Name:            req.Name,
 		AllowedChannels: req.AllowedChannels,
 		IsActive:        true,
 		SecretHash:      security.HMACSHA256Hex(rawSecret, h.apiKeyPepper),
 	}
+	h.apps[req.Namespace] = rec
 	h.mu.Unlock()
+	h.persistApp(r.Context(), rec)
 
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"success":   true,
@@ -897,6 +1008,7 @@ func (h *Handler) updateApp(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "NOT_FOUND"})
 		return
 	}
+	h.persistApp(r.Context(), app)
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "app": app})
 }
 
@@ -919,6 +1031,7 @@ func (h *Handler) rotateSecret(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "NOT_FOUND"})
 		return
 	}
+	h.persistApp(r.Context(), app)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success":   true,
 		"namespace": ns,

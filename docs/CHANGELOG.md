@@ -18,6 +18,30 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [1.1.0] — 2026-11-27
+
+### Added
+- **Persistent Audit Store Wiring (`cmd/otpgateway/main.go`):** Wired `AUDIT_DRIVER` (`sqlite` default with WAL mode, `postgres` via `DATABASE_URL`, or `none`) to `audit.NewSQLStore` with automatic SQLite parent directory creation.
+- **Failed Sandbox Attempt Logging (`internal/admin/admin.go`):** `sandboxVerify` now records failed verification attempts (`INVALID_OTP`, `NOT_FOUND`, `MAX_ATTEMPTS`, `EXPIRED_OR_ALREADY_USED`) in `AuditLog` with channel and error details.
+- **Vite Local Dev Proxy (`web/vite.config.ts`):** Proxies `/admin/api` and `/api` to `http://localhost:3000` for hot-reload development.
+- **Dynamic App Persistence & V1 Sync (`internal/audit/sqlstore.go`, `internal/admin/admin.go`, `cmd/otpgateway/v1_handlers.go`):** Persisted client apps in `otp_apps` table and synced Admin UI app creation, disable/enable, and secret rotation immediately with `/api/v1/otp/*`.
+- **DB History & Paginated Audit Logs (`internal/audit/`, `web/src/App.tsx`):** Added `QueryLogs` for SQLite/PostgreSQL with pagination (`limit`, `offset`, `total`), storage source badge, channel/status/search filters, and **Export CSV**.
+- **90-Day Retention Pruner (`cmd/otpgateway/main.go`):** Wired `audit.StartRetentionPruner` to automatically prune audit logs older than 90 days.
+- **MERN-Style Dev & Start Scripts (`package.json`, `scripts/dev.sh`):** Added `npm run dev`, `npm start`, `npm test`, and `npm run build` for native local development without Docker Desktop.
+
+### Changed
+- **Admin Credentials Hardening (`internal/admin/admin.go`):** Removed silent default credentials (`admin@otp.local` / `Admin@123456`); startup now panics if `ADMIN_SECRET` is set without `ADMIN_EMAIL` and a 12+ character `ADMIN_PASSWORD`.
+- **Redis Connection Pooling (`internal/store/redis/redis.go`):** Wired `MaxActive` → `PoolSize` and `MaxIdle` → `MinIdleConns` and documented pool settings in `config.sample.toml`.
+- **Fast2SMS Header Auth & Error Parsing (`internal/providers/fast2sms/fast2sms.go`):** Switched from `GET` with `authorization` query param to `POST` with `Authorization` header, added `route=q` (non-DLT quick testing) support, and parsed JSON error responses (`return: false`, `message`).
+- **Admin UI Card & Table Revisions (`web/src/App.tsx`):**
+  - **OTP Test Sandbox:** Unified single-page 3-step verification flow (Enter Phone/Email → Send → Enter 6-digit OTP manually → Verify), live TTL countdown, and live delivery error banner.
+  - **Audit Logs:** Added 4 KPI summary cards, search bar, Channel/Date/Details columns, and responsive mobile card layout.
+  - **Apps & API Keys:** Replaced table with App Cards grid and inline 2-step Rotate Key confirmation.
+  - **Alerts & Health:** Added status badges (`Healthy`, `Live`/`Mock`, `Active`/`Optional`), Refresh button, and mobile rule cards.
+- **Docker & Redis Reliability:** Enabled `CGO_ENABLED=1` (`gcc musl-dev`) in `Dockerfile` for `go-sqlite3`, and added `--stop-writes-on-bgsave-error no` to Redis in `deploy/docker-compose.yml`.
+
+---
+
 ## [1.0.0] — 2026-11-26
 
 Initial production release of the self-hosted **OTP Service**, forked from [`knadh/otpgateway`](https://github.com/knadh/otpgateway).

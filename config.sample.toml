@@ -21,10 +21,21 @@ host = "localhost"
 port = "6379"
 user = ""
 password = ""
+# Connection pooling (optional)
+max_active = 10
+max_idle = 5
+# Timeout in seconds
+timeout = "5s"
 
 # If this key is set, check|close events will be published to the key
 # using Redis PubSub (try watching with PSUBSCRIBE *).
 publish_key = ""
+
+
+# Audit log configuration.
+# Set AUDIT_DRIVER=none to disable persistent audit logs (NOT recommended for production).
+# For SQLite: AUDIT_DRIVER=sqlite (default), SQLITE_PATH=./data/otp_audit.db
+# For PostgreSQL: AUDIT_DRIVER=postgres, DATABASE_URL=postgres://user:pass@host:5432/dbname
 
 
 

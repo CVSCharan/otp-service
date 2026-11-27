@@ -34,6 +34,28 @@ type Event struct {
 	ExpiresAt      time.Time
 }
 
+// LogFilter specifies pagination and filtering options for querying audit history.
+type LogFilter struct {
+	Namespace string
+	Status    string
+	Channel   string
+	Search    string
+	Limit     int
+	Offset    int
+}
+
+// LogPage represents a paginated slice of audit events from DB or memory.
+type LogPage struct {
+	Events []Event
+	Total  int
+	Source string // "sqlite", "postgres", or "memory"
+}
+
+// LogQuerier is optionally implemented by persistent audit stores.
+type LogQuerier interface {
+	QueryLogs(ctx context.Context, f LogFilter) (LogPage, error)
+}
+
 // Store is the persistence interface implemented by none, sqlite, and postgres drivers.
 type Store interface {
 	Write(ctx context.Context, ev Event) error
@@ -119,6 +141,80 @@ func (a *AsyncLogger) Recent(limit int) []Event {
 		out = append(out, a.ring[i])
 	}
 	return out
+}
+
+// Query returns paginated audit logs from the persistent DB store if supported,
+// or falls back to the in-memory ring buffer.
+func (a *AsyncLogger) Query(ctx context.Context, f LogFilter) LogPage {
+	if f.Limit <= 0 || f.Limit > 200 {
+		f.Limit = 25
+	}
+	if f.Offset < 0 {
+		f.Offset = 0
+	}
+	if q, ok := a.store.(LogQuerier); ok {
+		if page, err := q.QueryLogs(ctx, f); err == nil {
+			return page
+		} else if a.log != nil {
+			a.log.Warn("audit DB query failed, falling back to ring buffer", "error", err)
+		}
+	}
+
+	all := a.Recent(200)
+	filtered := make([]Event, 0, len(all))
+	for _, ev := range all {
+		if f.Status != "" && ev.Status != f.Status {
+			continue
+		}
+		if f.Channel != "" && ev.Channel != f.Channel {
+			continue
+		}
+		if f.Namespace != "" && ev.Namespace != f.Namespace {
+			continue
+		}
+		if f.Search != "" && !containsFold(ev.OTPID, f.Search) && !containsFold(ev.Namespace, f.Search) {
+			continue
+		}
+		filtered = append(filtered, ev)
+	}
+	total := len(filtered)
+	if f.Offset >= total {
+		return LogPage{Events: []Event{}, Total: total, Source: "memory"}
+	}
+	end := f.Offset + f.Limit
+	if end > total {
+		end = total
+	}
+	return LogPage{Events: filtered[f.Offset:end], Total: total, Source: "memory"}
+}
+
+func containsFold(s, sub string) bool {
+	if len(sub) == 0 {
+		return true
+	}
+	if len(s) < len(sub) {
+		return false
+	}
+	for i := 0; i <= len(s)-len(sub); i++ {
+		match := true
+		for j := 0; j < len(sub); j++ {
+			c1, c2 := s[i+j], sub[j]
+			if c1 >= 'A' && c1 <= 'Z' {
+				c1 += 'a' - 'A'
+			}
+			if c2 >= 'A' && c2 <= 'Z' {
+				c2 += 'a' - 'A'
+			}
+			if c1 != c2 {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *AsyncLogger) run() {

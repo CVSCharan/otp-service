@@ -264,9 +264,9 @@ The failover chain uses a **circuit-breaker** pattern — if Fast2SMS fails 3 co
 A full React SPA served from `/admin/`:
 
 - **Dashboard** — KPI cards, cURL quick-start, 3D Security Core (Three.js WebGL)
-- **OTP Test Sandbox** — Send & verify OTPs without real SMS/email delivery
-- **Audit Logs** — PII-safe filterable event table (200 events, ring buffer)
-- **Apps & API Keys** — CRUD, one-time secret reveal, enable/disable, rotate
+- **OTP Test Sandbox** — Unified 3-step Phone (SMS) & Email verification flow (Mock or Live physical-device delivery)
+- **DB History & Logs** — Paginated SQLite/PostgreSQL audit history, channel/status/search filters, and CSV export
+- **Apps & API Keys** — DB-persisted CRUD synced live with `/api/v1/otp/*`, one-time secret reveal, enable/disable, 2-step rotate
 - **Alerts & Health** — Provider status, Prometheus alert rules, test alerts
 - **Profile & Roles** — Permissions, change password, RBAC matrix
 
@@ -278,18 +278,19 @@ A full React SPA served from `/admin/`:
 
 - Go 1.24+
 - Node.js 22+ / npm
-- Redis 7 (or `brew install redis`)
+- Redis 7+ (e.g. `brew install redis`)
 
-### Local Dev
+### Local Dev (Single Command)
 
 ```bash
-# Backend
-go run ./cmd/otpgateway -config config.toml
+brew services start redis
+npm run dev        # Starts Go backend (:3000) + Vite React UI (:5173/admin/)
+```
 
-# Frontend (separate terminal)
-cd web
-npm install
-npm run dev        # Vite dev server on http://localhost:5173
+Or build and run production mode locally:
+
+```bash
+npm start          # Builds web/dist and starts Go server at http://localhost:3000/admin/
 ```
 
 ### Tests
@@ -368,8 +369,9 @@ Quick steps:
 | `EMAIL_FROM` | — | Sender email address |
 | `TELEGRAM_BOT_TOKEN` | — | Telegram bot token for alerts |
 | `TELEGRAM_CHAT_ID` | — | Telegram chat/channel ID for alerts |
-| `AUDIT_DRIVER` | — | `memory` (default) or `postgres` |
-| `AUDIT_DSN` | — | Postgres DSN (when `AUDIT_DRIVER=postgres`) |
+| `AUDIT_DRIVER` | — | `sqlite` (default), `postgres`, or `none` |
+| `SQLITE_PATH` | — | SQLite DB path (default `./data/otp_audit.db`) |
+| `DATABASE_URL` | — | Postgres connection URL (required when `AUDIT_DRIVER=postgres`) |
 | `ADMIN_DEV_PREVIEW` | — | `true` to return reset OTP in response (dev only!) |
 
 ---

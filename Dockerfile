@@ -6,20 +6,23 @@ RUN npm install
 COPY web/ ./
 RUN npm run build
 
-# Stage 2: Build Go binary with embedded UI
+# Stage 2: Build Go binary with embedded UI (CGO enabled for go-sqlite3)
 FROM golang:1.24-alpine AS builder
+RUN apk add --no-cache gcc musl-dev
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
 COPY --from=ui-builder /ui/dist ./web/dist
-RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /out/otpgateway ./cmd/otpgateway
+RUN CGO_ENABLED=1 go build -ldflags="-s -w" -o /out/otpgateway ./cmd/otpgateway
 
 # Stage 3: Minimal non-root runtime
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates wget && \
-    adduser -D -u 10001 otpuser
+    adduser -D -u 10001 otpuser && \
+    mkdir -p /data && \
+    chown -R otpuser:otpuser /data
 
 WORKDIR /app
 COPY --from=builder /out/otpgateway /app/otpgateway

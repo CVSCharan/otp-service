@@ -1,0 +1,14 @@
+{
+  "name": "otp-service",
+  "private": true,
+  "version": "1.1.0",
+  "description": "Self-hosted OTP Service — MERN-style dev & start scripts",
+  "scripts": {
+    "dev": "bash scripts/dev.sh both",
+    "dev:backend": "bash scripts/dev.sh backend",
+    "dev:frontend": "cd web && npm run dev",
+    "build": "cd web && npm run build && cd .. && go build -o bin/otpgateway ./cmd/otpgateway",
+    "start": "cd web && npm run build && cd .. && bash scripts/dev.sh backend",
+    "test": "go test -race ./..."
+  }
+}
