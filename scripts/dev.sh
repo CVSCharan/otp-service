@@ -34,7 +34,11 @@ if [ "$MODE" = "backend" ]; then
   run_backend
 fi
 
-echo "[dev] Starting Go backend ($CONFIG_FILE) + Vite frontend (http://localhost:5173/admin/)..."
+SERVER_PORT="${SERVER_PORT:-3000}"
+VITE_PORT="${VITE_PORT:-5173}"
+export SERVER_PORT VITE_PORT
+
+echo "[dev] Starting Go backend ($CONFIG_FILE on :$SERVER_PORT) + Vite frontend (http://localhost:$VITE_PORT/admin/)..."
 go run ./cmd/otpgateway --config "$CONFIG_FILE" &
 BACK_PID=$!
 

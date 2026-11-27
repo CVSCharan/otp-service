@@ -279,8 +279,16 @@ func main() {
 	})
 
 	// HTTP Server with Slowloris protection & graceful SIGTERM shutdown.
+	listenAddr := ko.MustString("app.address")
+	if envPort := strings.TrimSpace(os.Getenv("SERVER_PORT")); envPort != "" {
+		if strings.Contains(envPort, ":") {
+			listenAddr = envPort
+		} else {
+			listenAddr = "0.0.0.0:" + envPort
+		}
+	}
 	srv := &http.Server{
-		Addr:              ko.MustString("app.address"),
+		Addr:              listenAddr,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       ko.MustDuration("app.server_timeout"),
 		WriteTimeout:      ko.MustDuration("app.server_timeout"),
